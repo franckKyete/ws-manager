@@ -1,0 +1,21 @@
+[package]
+name = "ws-plugin-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Plugin host for ws: registry, grants, consent, audit, sandbox and supervision"
+
+[dependencies]
+ws-plugin-api = { path = "../ws-plugin-api" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+dirs = "5.0"
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[lints]
+workspace = true
