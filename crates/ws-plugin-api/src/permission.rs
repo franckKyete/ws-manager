@@ -50,10 +50,17 @@ impl WsPermission {
     ];
 
     pub fn name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(p, _)| *p == self)
-            .map_or("", |(_, n)| n)
+        match self {
+            Self::WorkspacesRead => "ws.workspaces.read",
+            Self::WorkspacesWrite => "ws.workspaces.write",
+            Self::GitWrite => "ws.git.write",
+            Self::ExecRun => "ws.exec.run",
+            Self::ProcessRead => "ws.process.read",
+            Self::ProcessOutput => "ws.process.output",
+            Self::ProcessControl => "ws.process.control",
+            Self::ProcessInput => "ws.process.input",
+            Self::Events => "ws.events",
+        }
     }
 
     pub fn risk(self) -> Risk {
@@ -118,11 +125,11 @@ impl FromStr for Permission {
             "ws.plugin.call" => Err(bad("callee must be a plugin id")),
             "fs.read" => fs_path(arg).map(Self::FsRead).ok_or_else(|| bad(FS_HINT)),
             "fs.write" => fs_path(arg).map(Self::FsWrite).ok_or_else(|| bad(FS_HINT)),
-            "exec" if arg.starts_with('/') && !arg.contains("..") => Ok(Self::Exec(arg.into())),
-            "exec" => Err(bad("binary must be an absolute path")),
+            "exec" if clean_abs_path(arg) => Ok(Self::Exec(arg.into())),
+            "exec" => Err(bad("binary must be a clean absolute path")),
             "net" => match arg
                 .strip_prefix("port:")
-                .and_then(|p| p.parse::<u16>().ok())
+                .and_then(|p| p.parse::<u16>().ok().filter(|n| p == n.to_string()))
             {
                 Some(port) if port > 0 => Ok(Self::NetPort(port)),
                 _ => Err(bad(
@@ -134,12 +141,25 @@ impl FromStr for Permission {
     }
 }
 
-const FS_HINT: &str = "path must be absolute (not '/') or ${PROJECT_ROOTS}[/...], without '..'";
+const FS_HINT: &str =
+    "path must be a clean absolute path (not '/') or ${PROJECT_ROOTS}[/...]: no '.', '..', empty components or trailing '/'";
+
+/// Absolute, normalized, at least one real component, no control characters.
+pub(crate) fn clean_abs_path(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.chars().any(char::is_control)
+        && p[1..]
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
 
 fn fs_path(p: &str) -> Option<String> {
-    let rooted = p.starts_with('/') || p == PROJECT_ROOTS || p.starts_with("${PROJECT_ROOTS}/");
-    let safe = p != "/" && !p.split('/').any(|c| c == "..") && !p.chars().any(char::is_control);
-    (rooted && safe).then(|| p.to_string())
+    let ok = match p.strip_prefix(PROJECT_ROOTS) {
+        Some("") => true,
+        Some(rest) => clean_abs_path(rest),
+        None => clean_abs_path(p),
+    };
+    ok.then(|| p.to_string())
 }
 
 impl fmt::Display for Permission {
@@ -179,7 +199,7 @@ pub enum Gate {
 }
 
 /// The single method-to-permission map. `None` means the method is unknown.
-pub fn method_gate(method: &str) -> Option<Gate> {
+pub fn method_permission(method: &str) -> Option<Gate> {
     use WsPermission::*;
     let ws = |p| Some(Gate::Ws(p));
     match method {
@@ -237,6 +257,15 @@ mod tests {
             "fs.read:relative/x",
             "fs.read:/a/../etc",
             "fs.read:/",
+            "fs.read://",
+            "fs.read:/.",
+            "fs.read:/a/",
+            "fs.read:/a//b",
+            "fs.read:${PROJECT_ROOTS}x",
+            "exec:/",
+            "exec:/usr/bin/",
+            "net:port:+443",
+            "net:port:0443",
             "fs.write:/tmp/x\ny",
             "exec:git",
             "ws.plugin.call:Bad_Id",
@@ -265,18 +294,85 @@ mod tests {
     }
 
     #[test]
-    fn method_map_covers_the_api_and_rejects_unknowns() {
-        assert_eq!(method_gate("log.write"), Some(Gate::Open));
+    fn every_api_method_maps_to_exactly_one_gate() {
+        let methods = [
+            "core.info",
+            "core.paths",
+            "core.stats",
+            "project.list",
+            "project.get",
+            "project.init",
+            "project.add",
+            "project.fetch",
+            "project.sync",
+            "project.register",
+            "project.unregister",
+            "workspace.list",
+            "workspace.get",
+            "workspace.status",
+            "workspace.create",
+            "workspace.end",
+            "workspace.exec",
+            "repo.list",
+            "repo.add",
+            "repo.remove",
+            "repo.lock",
+            "repo.unlock",
+            "git.status",
+            "git.branches",
+            "git.push",
+            "git.pull",
+            "env.get",
+            "env.sync",
+            "lifecycle.status",
+            "lifecycle.run",
+            "process.list",
+            "process.get",
+            "process.state",
+            "process.output",
+            "process.screen",
+            "process.scrollback",
+            "process.start",
+            "process.stop",
+            "process.restart",
+            "process.attach",
+            "process.detach",
+            "process.input",
+            "event.subscribe",
+            "event.unsubscribe",
+            "plugin.list",
+            "plugin.info",
+            "plugin.call",
+            "log.write",
+            "register",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for m in methods {
+            assert!(method_permission(m).is_some(), "{m} is unmapped");
+            if let Some(Gate::Ws(p)) = method_permission(m) {
+                seen.insert(p.name());
+            }
+        }
         assert_eq!(
-            method_gate("process.input"),
+            seen.len(),
+            WsPermission::ALL.len(),
+            "every ws.* permission gates a method"
+        );
+    }
+
+    #[test]
+    fn method_map_covers_the_api_and_rejects_unknowns() {
+        assert_eq!(method_permission("log.write"), Some(Gate::Open));
+        assert_eq!(
+            method_permission("process.input"),
             Some(Gate::Ws(WsPermission::ProcessInput))
         );
         assert_eq!(
-            method_gate("git.push"),
+            method_permission("git.push"),
             Some(Gate::Ws(WsPermission::GitWrite))
         );
-        assert_eq!(method_gate("plugin.call"), Some(Gate::PluginCall));
-        assert_eq!(method_gate("config.set"), None);
-        assert_eq!(method_gate("kv.get"), None);
+        assert_eq!(method_permission("plugin.call"), Some(Gate::PluginCall));
+        assert_eq!(method_permission("config.set"), None);
+        assert_eq!(method_permission("kv.get"), None);
     }
 }
