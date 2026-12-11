@@ -1,0 +1,12 @@
+[package]
+name = "ws-plugin-api"
+version = "0.1.0"
+edition = "2021"
+description = "Shared types for the ws plugin host and plugins: manifest, permissions, wire protocol"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "1.0"
+
+[lints]
+workspace = true
