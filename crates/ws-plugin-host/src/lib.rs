@@ -7,6 +7,8 @@ pub mod audit;
 pub mod consent;
 pub mod grants;
 pub mod paths;
+pub mod policy;
 pub mod registry;
+pub mod sandbox;
 
 mod fsutil;
