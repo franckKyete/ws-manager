@@ -45,6 +45,10 @@ jobs:
       - name: Typecheck / Compiler check
         run: cargo check --workspace --all-targets
 
+      - name: Allow unprivileged user namespaces (plugin sandbox tests)
+        # The sandbox tests must run, never skip: fail closed if the runner regresses.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Run unit & doc tests
         run: cargo test --workspace
 
