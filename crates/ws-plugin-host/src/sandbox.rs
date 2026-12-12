@@ -45,9 +45,11 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 /// PID 1 of the plugin, for the waiter's signal handler.
 static PLUGIN_PID: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn forward_signal(sig: libc::c_int) {
+extern "C" fn forward_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     let pid = PLUGIN_PID.load(Ordering::SeqCst);
-    if pid > 0 {
+    // A terminal signal reached the plugin along with us: do not deliver it twice.
+    // SAFETY: the kernel passes a valid siginfo to an `SA_SIGINFO` handler.
+    if pid > 0 && unsafe { (*info).si_code } != libc::SI_KERNEL {
         unsafe { libc::kill(pid, sig) };
     }
 }
@@ -587,8 +589,10 @@ fn enter(p: &Prepared) -> io::Result<()> {
             // them with forwarding, so a graceful SIGTERM reaches the plugin.
             PLUGIN_PID.store(child, Ordering::SeqCst);
             for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-                let handler = forward_signal as extern "C" fn(libc::c_int);
-                libc::signal(sig, handler as libc::sighandler_t);
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = forward_signal as *const () as libc::sighandler_t;
+                action.sa_flags = libc::SA_SIGINFO;
+                libc::sigaction(sig, &action, std::ptr::null_mut());
             }
             // Close every inherited fd except the liveness pipe, notably std's exec-error
             // pipe, so the supervisor's spawn() returns as soon as the plugin has exec'd.

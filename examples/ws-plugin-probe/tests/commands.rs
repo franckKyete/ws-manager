@@ -4,12 +4,14 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::{json, Value};
+use ws_plugin_host::grants::GrantStore;
 use ws_plugin_host::paths::PluginDirs;
 
 struct Cli<'a> {
@@ -135,6 +137,17 @@ fn plugins_add_commands_and_call_each_other() {
         "{out:?}"
     );
 
+    let stdout = cli.stdout(&["probe-cli", "echo", "0", "--", "a", "--", "b"]);
+    assert!(
+        stdout.contains(r#"args=["--", "a", "--", "b"]"#),
+        "{stdout}"
+    );
+    let out = cli.run(&["-v", "probe-cli", "echo", "0"], "");
+    assert!(
+        !out.status.success(),
+        "options before a plugin command: {out:?}"
+    );
+
     // The same sandbox as under the daemon: no looser CLI mode.
     assert_ne!(cli.stdout(&["probe-cli", "read", &secret]).trim(), "\"ok\"");
 
@@ -142,6 +155,14 @@ fn plugins_add_commands_and_call_each_other() {
     assert_ne!(
         cli.stdout(&["probe-cli", "read", ".bashrc"]).trim(),
         "\"ok\""
+    );
+
+    // Large parameters arrive.
+    let big = json!({"blob": "x".repeat(100_000)}).to_string();
+    let reply = cli.call(&["probe-cli", "call", "n1", "probe.echo", &big]);
+    assert_eq!(
+        reply["result"]["params"]["blob"].as_str().map(str::len),
+        Some(100_000)
     );
 
     // Calls work, and name the caller.
@@ -200,6 +221,45 @@ fn plugins_add_commands_and_call_each_other() {
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(130));
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // Ignored signals stay ignored, as under `nohup`.
+    let mut command = cli.command(&["probe-cli", "sleep"]);
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    // SAFETY: signalling our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "SIGHUP was ignored");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    // A running command stops when its grant is taken away.
+    let mut child = cli
+        .command(&["probe-cli", "poll"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "polling\n");
+    let started = Instant::now();
+    GrantStore::new(env.dirs.grants_file())
+        .revoke_all("n0")
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
     assert!(started.elapsed() < Duration::from_secs(5));
 
     // Removing the manifests gives back exactly the original output.

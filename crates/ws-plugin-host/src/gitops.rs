@@ -4,6 +4,7 @@
 //! except pack data that the plugin's own sandbox produced; everything that touches the
 //! real repository stays in that sandbox.
 
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -80,8 +81,18 @@ impl Mirror {
             .current_dir(&self.path)
             .env("GIT_DIR", &self.path)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("SSH_ASKPASS_REQUIRE", "never")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
+        // Without a controlling terminal ssh cannot prompt on `/dev/tty`, which a plugin
+        // command shares and could read the passphrase from first.
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
         let (status, out, errors) = run(&mut cmd, closing)?;
         if status != 0 {
             // git's messages can quote the URL, credentials included.
@@ -102,6 +113,28 @@ impl Mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_side_git_has_no_controlling_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let closing = AtomicBool::new(false);
+        let mirror = Mirror::open(tmp.path().join("m.git"), &closing).unwrap();
+        // The shell's session is git's own, which therefore has no terminal.
+        let out = mirror
+            .run(&["-c", "alias.stat=!cat /proc/$$/stat", "stat"], &closing)
+            .unwrap();
+        let session: i32 = out
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: querying our own session.
+        assert_ne!(session, unsafe { libc::getsid(0) });
+    }
 
     #[test]
     fn only_network_remotes_have_a_port() {

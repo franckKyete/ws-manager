@@ -1,7 +1,7 @@
 //! Commands contributed by plugins. They run in the same sandbox as the daemon's plugins,
 //! on the user's terminal. Plugins need Linux; elsewhere there are none.
 
-use clap::{Arg, ArgMatches, Command, CommandFactory};
+use clap::{Arg, Command, CommandFactory};
 
 use crate::cli::Cli;
 
@@ -68,25 +68,19 @@ pub fn augment(mut cli: Command, commands: &[(String, String)]) -> Command {
 
 /// Run a plugin command and return the exit code.
 #[cfg(target_os = "linux")]
-pub fn run(name: &str, matches: &ArgMatches) -> i32 {
+pub fn run(name: &str, args: &[String]) -> i32 {
     use std::sync::Arc;
     use ws_plugin_host::paths::PluginDirs;
     use ws_plugin_host::runtime::run_plugin_command;
     use ws_plugin_host::supervisor::SupervisorConfig;
 
-    let args: Vec<String> = matches
-        .get_many::<String>("args")
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
     let result = (|| {
         let dirs = PluginDirs::from_user_dirs().ok_or("no home directory")?;
         let mut config = SupervisorConfig::new(dirs);
         config.reserved = reserved_names();
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
         let roots = || ws_core::registry::list_registered_projects(None, false);
-        run_plugin_command(config, Arc::new(roots), name, &args, &cwd)
+        run_plugin_command(config, Arc::new(roots), name, args, &cwd)
     })();
     result.unwrap_or_else(|e| {
         ws_core::output::OutputHandler::print_err(&format!("{name}: {e}"));
@@ -95,6 +89,6 @@ pub fn run(name: &str, matches: &ArgMatches) -> i32 {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run(_: &str, _: &ArgMatches) -> i32 {
+pub fn run(_: &str, _: &[String]) -> i32 {
     1
 }

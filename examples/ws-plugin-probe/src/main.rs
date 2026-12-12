@@ -155,6 +155,14 @@ fn command(host: &mut Host) -> Result<i32, Box<dyn std::error::Error>> {
             println!("{}", host.call("plugin.call", &request)?);
             Ok(0)
         }
+        // Keep using the API until killed.
+        ["poll"] => {
+            println!("polling");
+            loop {
+                host.call("core.info", &Value::Null)?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
         // Wait for a signal, without handling it.
         ["sleep"] => {
             println!("sleeping");

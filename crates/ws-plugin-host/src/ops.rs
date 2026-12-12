@@ -394,6 +394,9 @@ fn wait(child: &mut Child, cancelled: &AtomicBool) -> Result<i32, RpcError> {
         }
         let timed_out = Instant::now() >= deadline;
         if timed_out || cancelled.load(Ordering::SeqCst) {
+            // Host-side git leads its own session: take its ssh or helper with it.
+            // SAFETY: signalling a process group that can only be our child's.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
             return Err(match timed_out {

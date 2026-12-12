@@ -43,6 +43,11 @@ fn main() {
     let mut full_args = vec![std::env::args().next().unwrap_or_else(|| "ws".to_string())];
     full_args.extend(normalized);
 
+    // Everything after a plugin command belongs to the plugin, untouched by clap.
+    if let Some(name) = full_args.get(1).filter(|a| plugin_names.contains(a)) {
+        process::exit(commands::plugin::run(name, &full_args[2..]))
+    }
+
     // Without plugins, parsing and help are exactly what they were.
     let parsed = if plugins.is_empty() {
         Cli::try_parse_from(&full_args)
@@ -50,9 +55,10 @@ fn main() {
         commands::plugin::augment(Cli::command(), &plugins)
             .try_get_matches_from(&full_args)
             .and_then(|matches| match matches.subcommand() {
-                Some((name, args)) if plugin_names.iter().any(|p| p == name) => {
-                    process::exit(commands::plugin::run(name, args))
-                }
+                Some((name, _)) if plugin_names.iter().any(|p| p == name) => Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("ws options are not supported before '{name}'\n"),
+                )),
                 _ => Cli::from_arg_matches(&matches),
             })
     };

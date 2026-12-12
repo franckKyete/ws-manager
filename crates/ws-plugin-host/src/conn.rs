@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use ws_plugin_api::protocol::{decode, encode, MAX_LINE_BYTES};
 use ws_plugin_api::{
     method_permission, ErrorCode, Gate, Message, Permission, ProtocolError, Request, Response,
@@ -107,6 +107,15 @@ impl Outbox {
         g.queue.push_back((coalesce.map(String::from), line));
         self.cv.notify_one();
         true
+    }
+
+    /// Queue the host's own request behind the replies already waiting: it is not part of
+    /// a backlog the plugin caused, so the cap does not apply.
+    fn push_request(&self, line: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.bytes += line.len();
+        g.queue.push_back((None, line));
+        self.cv.notify_one();
     }
 
     pub fn overflowed(&self) -> bool {
@@ -207,13 +216,23 @@ fn read_line(r: &mut impl BufRead) -> Result<Option<String>, ProtocolError> {
 }
 
 /// Check the method's permission against the granted set (the single enforcement point).
-fn authorize(granted: &[Permission], method: &str) -> Result<(), RpcError> {
+fn authorize(granted: &[Permission], method: &str, params: &Value) -> Result<(), RpcError> {
     match method_permission(method) {
         None => Err(RpcError::new(
             ErrorCode::UnknownMethod,
             format!("unknown method '{method}'"),
         )),
-        Some(Gate::Open | Gate::PluginCall) => Ok(()), // plugin.call is checked per callee by its handler
+        Some(Gate::Open) => Ok(()),
+        Some(Gate::PluginCall) => match params["plugin"].as_str() {
+            Some(callee) if !granted.contains(&Permission::PluginCall(callee.to_string())) => {
+                Err(RpcError::new(
+                    ErrorCode::CapabilityDenied,
+                    format!("ws.plugin.call:{callee} not granted"),
+                ))
+            }
+            // A missing callee is the handler's to report.
+            _ => Ok(()),
+        },
         Some(Gate::Ws(p)) if granted.contains(&Permission::Ws(p)) => Ok(()),
         Some(Gate::Ws(p)) => Err(RpcError::new(
             ErrorCode::CapabilityDenied,
@@ -300,7 +319,7 @@ pub fn serve(
     registered.store(true, Ordering::SeqCst);
     let calling = call.is_some();
     if let Some(line) = call.take() {
-        outbox.push(line, None);
+        outbox.push_request(line);
     }
     let mut answer = None;
 
@@ -328,7 +347,7 @@ pub fn serve(
                         );
                         continue;
                     }
-                    match authorize(&info.granted, &req.method) {
+                    match authorize(&info.granted, &req.method, &req.params) {
                         Ok(()) if req.method == "event.subscribe" => reply(
                             match event_names(&req)
                                 .and_then(|names| broker.subscribe(&info.id, &names))
@@ -445,10 +464,10 @@ mod tests {
         for (own, methods) in table {
             for method in methods.split_whitespace() {
                 for (other, _) in table {
-                    let result = authorize(&[Permission::Ws(*other)], method);
+                    let result = authorize(&[Permission::Ws(*other)], method, &Value::Null);
                     assert_eq!(result.is_ok(), other == own, "{method} with {other:?}");
                 }
-                let denied = authorize(&[], method).unwrap_err();
+                let denied = authorize(&[], method, &Value::Null).unwrap_err();
                 assert_eq!(denied.code, ErrorCode::CapabilityDenied, "{method}");
             }
         }
@@ -457,14 +476,18 @@ mod tests {
     #[test]
     fn authorization_denies_ungranted_and_rejects_unknown_methods() {
         let granted = vec!["ws.workspaces.read".parse().unwrap()];
-        assert!(authorize(&granted, "workspace.list").is_ok());
-        assert!(authorize(&granted, "log.write").is_ok());
+        assert!(authorize(&granted, "workspace.list", &Value::Null).is_ok());
+        assert!(authorize(&granted, "log.write", &Value::Null).is_ok());
         assert_eq!(
-            authorize(&granted, "workspace.create").unwrap_err().code,
+            authorize(&granted, "workspace.create", &Value::Null)
+                .unwrap_err()
+                .code,
             ErrorCode::CapabilityDenied
         );
         assert_eq!(
-            authorize(&granted, "config.set").unwrap_err().code,
+            authorize(&granted, "config.set", &Value::Null)
+                .unwrap_err()
+                .code,
             ErrorCode::UnknownMethod
         );
     }

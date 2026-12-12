@@ -7,6 +7,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -476,7 +477,8 @@ impl CoreApi {
             ));
         }
 
-        let _lock = WorkspaceLock::acquire(&root, param(req, "workspace")?)
+        let stopping = || caller.closing.load(Ordering::SeqCst);
+        let _lock = WorkspaceLock::acquire_unless(&root, param(req, "workspace")?, &stopping)
             .map_err(|e| err(ErrorCode::Conflict, e.to_string()))?;
         if pull {
             let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
@@ -597,8 +599,6 @@ impl CoreApi {
         let method = param(req, "method")?;
         let wanted = Permission::PluginCall(callee.to_string());
         if !caller.granted.contains(&wanted) {
-            let audit = AuditLog::new(self.dirs.audit_file());
-            let _ = audit.record(&Event::now(caller.id, Kind::Denied, wanted.to_string()));
             return Err(err(
                 ErrorCode::CapabilityDenied,
                 format!("{wanted} not granted"),

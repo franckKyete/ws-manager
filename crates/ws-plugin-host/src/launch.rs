@@ -8,13 +8,14 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use ws_plugin_api::protocol::MAX_LINE_BYTES;
 use ws_plugin_api::{ErrorCode, Manifest, Permission, Response, RpcError, PROTOCOL_VERSION};
 
 use crate::audit::{AuditLog, Event, Kind};
@@ -115,15 +116,19 @@ fn verified_copy(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::R
     Ok(path)
 }
 
+/// Keep fd 3 occupied for good, so the exec-status pipe `Command` creates can never land on
+/// the number the plugin's socket is moved to.
+fn reserve_fd3() {
+    static FD3: OnceLock<Option<File>> = OnceLock::new();
+    FD3.get_or_init(|| File::open("/dev/null").ok());
+}
+
 /// A sandboxed, not yet started plugin, with its connection.
 pub struct Prepared {
     pub cmd: Command,
     pub host_end: UnixStream,
     plugin_end: UnixStream,
     pub info: ConnInfo,
-    /// Keeps fd 3 occupied, so the exec-status pipe `Command` creates cannot land on the
-    /// number the plugin's socket is moved to.
-    _fd3: Option<File>,
 }
 
 impl Prepared {
@@ -192,7 +197,7 @@ pub fn prepare(ctx: &LaunchContext, m: &Manifest) -> Result<Prepared, SpawnError
     create_private_dirs(&data_dir).map_err(|e| failed(&e))?;
     create_private_dirs(&staging).map_err(|e| failed(&e))?;
 
-    let fd3 = File::open("/dev/null").ok();
+    reserve_fd3();
     let (host_end, plugin_end) = UnixStream::pair().map_err(|e| failed(&e))?;
     let mut cmd = Command::new(&verified);
     confine(&mut cmd, &policy, &staging).map_err(|e| refused(&e))?;
@@ -233,7 +238,6 @@ pub fn prepare(ctx: &LaunchContext, m: &Manifest) -> Result<Prepared, SpawnError
             events,
             chain: vec![],
         },
-        _fd3: fd3,
     })
 }
 
@@ -302,6 +306,13 @@ pub fn call(
     let unavailable = |e: SpawnError| RpcError::new(ErrorCode::Unavailable, e.to_string());
     let caller = chain.last().cloned().unwrap_or_default();
     let request = json!({"id": 1, "method": method, "params": params, "caller": caller});
+    let request = format!("{request}\n");
+    if request.len() > MAX_LINE_BYTES {
+        return Err(RpcError::new(
+            ErrorCode::MessageTooLarge,
+            "the parameters are too large to pass on",
+        ));
+    }
     let mut prepared = prepare(ctx, m).map_err(unavailable)?;
     prepared.info.chain = chain;
     prepared
@@ -324,7 +335,7 @@ pub fn call(
         if let Some(stderr) = stderr {
             scope.spawn(|| crate::supervisor::forward_log(stderr, &id, log));
         }
-        let reply = session.run(host_end, info, Some(format!("{request}\n")), |rx| {
+        let reply = session.run(host_end, info, Some(request), |rx| {
             let deadline = Instant::now() + CALL_TIMEOUT;
             let reply = loop {
                 match rx.recv_timeout(Duration::from_millis(20)) {
@@ -354,11 +365,121 @@ pub fn call(
     }
 }
 
-/// The last terminal signal received while a plugin command runs.
+/// The last terminal signal received while a plugin command runs, plus [`FROM_TTY`] when
+/// the kernel raised it for the whole foreground process group.
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+const FROM_TTY: i32 = 0x100;
+/// How long a plugin that handles `SIGTERM` or `SIGHUP` gets to finish.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const GRANT_POLL: Duration = Duration::from_millis(500);
 
-extern "C" fn note_signal(signal: libc::c_int) {
-    SIGNAL.store(signal, Ordering::SeqCst);
+extern "C" fn note_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the kernel passes a valid siginfo to an `SA_SIGINFO` handler.
+    let from_tty = unsafe { (*info).si_code } == libc::SI_KERNEL;
+    SIGNAL.store(
+        signal | if from_tty { FROM_TTY } else { 0 },
+        Ordering::SeqCst,
+    );
+}
+
+/// The signal handlers and terminal settings, put back when dropped.
+struct Terminal {
+    handlers: Vec<(i32, libc::sigaction)>,
+    modes: Option<libc::termios>,
+}
+
+impl Terminal {
+    fn take() -> Self {
+        SIGNAL.store(0, Ordering::SeqCst);
+        let mut handlers = vec![];
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP] {
+            // SAFETY: plain data, filled by the kernel before it is read; the handler only
+            // stores an integer.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut old);
+                // Ignored stays ignored, as under `nohup`; the plugin inherits that.
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = note_signal as *const () as libc::sighandler_t;
+                new.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                libc::sigaction(signal, &new, std::ptr::null_mut());
+                handlers.push((signal, old));
+            }
+        }
+        // SAFETY: as above.
+        let modes = unsafe {
+            let mut modes: libc::termios = std::mem::zeroed();
+            (libc::tcgetattr(0, &mut modes) == 0).then_some(modes)
+        };
+        Self { handlers, modes }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        // SAFETY: restoring what `take` read.
+        unsafe {
+            for (signal, old) in &self.handlers {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+            // A killed plugin may have left the terminal raw or silent.
+            if let Some(modes) = &self.modes {
+                libc::tcsetattr(0, libc::TCSANOW, modes);
+            }
+        }
+    }
+}
+
+/// Wait for a plugin command, passing on signals and stopping it if its grant changes.
+fn supervise(child: &mut Child, dirs: &PluginDirs, id: &str) -> Result<i32, String> {
+    let grant = || GrantStore::new(dirs.grants_file()).load().ok()?.remove(id);
+    let started_with = grant();
+    let mut checked = Instant::now();
+    let mut deadline: Option<(Instant, i32)> = None;
+    let kill = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(1)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("wait: {e}")),
+        }
+        let noted = SIGNAL.swap(0, Ordering::SeqCst);
+        let signal = noted & !FROM_TTY;
+        if signal != 0 {
+            if !handles(child.id(), signal) {
+                kill(child);
+                return Ok(128 + signal);
+            }
+            // The terminal already delivered its own signals to the plugin.
+            if noted & FROM_TTY == 0 {
+                // SAFETY: signalling our own child, which forwards to the plugin.
+                unsafe { libc::kill(child.id() as i32, signal) };
+            }
+            if signal == libc::SIGTERM || signal == libc::SIGHUP {
+                deadline.get_or_insert((Instant::now() + STOP_GRACE, signal));
+            }
+        }
+        if let Some((at, signal)) = deadline {
+            if Instant::now() >= at {
+                kill(child);
+                return Ok(128 + signal);
+            }
+        }
+        if checked.elapsed() >= GRANT_POLL {
+            checked = Instant::now();
+            if grant() != started_with {
+                kill(child);
+                return Err("stopped: its grant changed".to_string());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Whether the plugin, PID 1 inside its namespace, handles `signal`. The kernel drops
@@ -402,12 +523,7 @@ pub fn run_command(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     let audit = Arc::new(AuditLog::new(ctx.dirs.audit_file()));
-    SIGNAL.store(0, Ordering::SeqCst);
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGHUP] {
-        let handler = note_signal as extern "C" fn(libc::c_int);
-        // SAFETY: the handler only stores an integer.
-        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
-    }
+    let _terminal = Terminal::take();
     let (mut child, host_end, info) = prepared.spawn().map_err(|e| e.to_string())?;
     let _ = audit.record(&Event::now(
         &m.id,
@@ -420,19 +536,8 @@ pub fn run_command(
         closing: Arc::default(),
     };
     session
-        .run(host_end, info, None, |_| loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status.code().unwrap_or(1)),
-                Ok(None) => {}
-                Err(e) => break Err(format!("wait: {e}")),
-            }
-            let signal = SIGNAL.swap(0, Ordering::SeqCst);
-            if signal != 0 && !handles(child.id(), signal) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Ok(128 + signal);
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        .run(host_end, info, None, |_| {
+            supervise(&mut child, &ctx.dirs, &m.id)
         })
         .map_err(|e| e.to_string())?
 }

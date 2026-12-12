@@ -28,6 +28,15 @@ pub struct WorkspaceLock {
 impl WorkspaceLock {
     /// Lock `workspace` of the project at `project_root`, waiting for other holders.
     pub fn acquire(project_root: &Path, workspace: &str) -> Result<Self, WSError> {
+        Self::acquire_unless(project_root, workspace, &|| false)
+    }
+
+    /// [`acquire`](Self::acquire), giving up as soon as `cancelled` says so.
+    pub fn acquire_unless(
+        project_root: &Path,
+        workspace: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, WSError> {
         let name = Path::new(workspace.trim_start_matches('@'))
             .file_name()
             .ok_or_else(|| WSError::Validation(format!("Invalid workspace name '{workspace}'")))?;
@@ -63,7 +72,7 @@ impl WorkspaceLock {
             ));
             let deadline = Instant::now() + PATIENCE;
             while file.try_lock().is_err() {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || cancelled() {
                     return Err(WSError::Validation(format!(
                         "gave up waiting: {} is still locked",
                         path.display()
