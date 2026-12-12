@@ -1,7 +1,7 @@
 # ws-plugin-probe
 
-The dummy plugin. It moves no `ws` feature; it exists to prove the plugin host and to be
-copied when writing a real plugin.
+The dummy plugin. It moves no `ws` feature; it exists to prove the plugin host
+and to be copied when writing a real plugin.
 
 ## Install by hand
 
