@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, Write};
 
+use std::collections::BTreeMap;
 use thiserror::Error;
 use ws_plugin_api::{Manifest, Permission, Risk};
 
@@ -22,6 +23,8 @@ pub struct ConsentRequest {
     pub entry_sha256: String,
     pub required: Vec<PermissionItem>,
     pub optional: Vec<PermissionItem>,
+    /// Callees and their permissions, or `None` for one that is not installed.
+    pub reachable: Vec<(String, Option<Vec<PermissionItem>>)>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -61,7 +64,39 @@ impl ConsentRequest {
             entry_sha256: m.entry_sha256.clone(),
             required: m.permissions.required.iter().map(item).collect(),
             optional: m.permissions.optional.iter().map(item).collect(),
+            reachable: vec![],
         }
+    }
+
+    /// Add what the plugin could get done through the plugins it may call, directly or
+    /// further down: each callee's permissions are in effect the caller's too.
+    pub fn with_callees(mut self, m: &Manifest, installed: &BTreeMap<String, Manifest>) -> Self {
+        let callees = |m: &Manifest| -> Vec<String> {
+            m.all_permissions()
+                .filter_map(|p| match p {
+                    Permission::PluginCall(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut queue = callees(m);
+        let mut seen = vec![m.id.clone()];
+        while let Some(id) = queue.pop() {
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id.clone());
+            let permissions = match installed.get(&id) {
+                Some(callee) => {
+                    queue.extend(callees(callee));
+                    Some(callee.all_permissions().map(item).collect())
+                }
+                None => None,
+            };
+            self.reachable.push((id, permissions));
+        }
+        self.reachable.sort_by(|a, b| a.0.cmp(&b.0));
+        self
     }
 
     pub fn render(&self) -> String {
@@ -76,6 +111,17 @@ impl ConsentRequest {
                     it.permission,
                     risk_label(it.risk)
                 );
+            }
+        }
+        for (callee, permissions) in &self.reachable {
+            s += &format!("  reachable through this plugin, via '{callee}':\n");
+            match permissions {
+                Some(items) => {
+                    for it in items {
+                        s += &format!("    {} (risk: {})\n", it.permission, risk_label(it.risk));
+                    }
+                }
+                None => s += "    unknown: it is not installed yet\n",
             }
         }
         s

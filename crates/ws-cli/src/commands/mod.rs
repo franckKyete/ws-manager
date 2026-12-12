@@ -15,6 +15,7 @@ pub mod launch;
 pub mod lifecycle;
 pub mod list;
 pub mod open;
+pub mod plugin;
 pub mod project;
 pub mod repo;
 pub mod service;

@@ -1,4 +1,4 @@
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::process;
 use ws_core::config::ConfigLoader;
 use ws_core::output::OutputHandler;
@@ -32,16 +32,37 @@ use commands::repo::*;
 use commands::service::*;
 use commands::setup::*;
 use commands::status::*;
-use helpers::normalize_cli_args;
+use helpers::normalize_cli_args_with;
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let normalized = normalize_cli_args(&raw_args);
+    let plugins = commands::plugin::installed_commands();
+    let plugin_names: Vec<String> = plugins.iter().map(|(name, _)| name.clone()).collect();
+    let normalized = normalize_cli_args_with(&raw_args, &plugin_names);
 
     let mut full_args = vec![std::env::args().next().unwrap_or_else(|| "ws".to_string())];
     full_args.extend(normalized);
 
-    let cli = match Cli::try_parse_from(&full_args) {
+    // Everything after a plugin command belongs to the plugin, untouched by clap.
+    if let Some(name) = full_args.get(1).filter(|a| plugin_names.contains(a)) {
+        process::exit(commands::plugin::run(name, &full_args[2..]))
+    }
+
+    // Without plugins, parsing and help are exactly what they were.
+    let parsed = if plugins.is_empty() {
+        Cli::try_parse_from(&full_args)
+    } else {
+        commands::plugin::augment(Cli::command(), &plugins)
+            .try_get_matches_from(&full_args)
+            .and_then(|matches| match matches.subcommand() {
+                Some((name, _)) if plugin_names.iter().any(|p| p == name) => Err(clap::Error::raw(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("ws options are not supported before '{name}'\n"),
+                )),
+                _ => Cli::from_arg_matches(&matches),
+            })
+    };
+    let cli = match parsed {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
@@ -52,7 +73,7 @@ fn main() {
     let command = match cli.command {
         Some(cmd) => cmd,
         None => {
-            let mut cmd = Cli::command();
+            let mut cmd = commands::plugin::augment(Cli::command(), &plugins);
             let _ = cmd.print_help();
             println!();
             return;

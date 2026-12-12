@@ -101,7 +101,79 @@ fn save(path: &Path, value: &Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Answer a `plugin.call`. `probe.relay` passes the call on, which is how cycles and
+/// depth get exercised.
+fn answer(host: &mut Host, request: &Value) -> std::io::Result<()> {
+    let params = &request["params"];
+    let outcome = match request["method"].as_str() {
+        Some("probe.echo") => {
+            json!({"result": {"params": params, "caller": request["caller"]}})
+        }
+        Some("probe.relay") => {
+            let mut reply = host.call("plugin.call", params)?;
+            let key = if reply.get("error").is_some() {
+                "error"
+            } else {
+                "result"
+            };
+            json!({key: reply[key].take()})
+        }
+        _ => json!({"error": {"code": "unknown_method", "message": "no such method",
+            "retryable": false}}),
+    };
+    let mut response = outcome;
+    response["id"] = request["id"].clone();
+    writeln!(host.writer, "{response}")
+}
+
+/// `ws probe-cli ...`: the plugin's command, on the user's terminal.
+fn command(host: &mut Host) -> Result<i32, Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `ws @name probe-cli ...` arrives as `probe-cli @name ...`.
+    if words.first().is_some_and(|w| w.starts_with('@')) {
+        println!("workspace={}", words.remove(0));
+    }
+    match words.as_slice() {
+        // Echo the arguments, the directory and a line of stdin; exit as told.
+        ["echo", code, rest @ ..] => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            println!("args={rest:?}");
+            println!("cwd={}", std::env::current_dir()?.display());
+            println!("stdin={}", line.trim_end());
+            eprintln!("to stderr");
+            Ok(code.parse()?)
+        }
+        ["read", path] => {
+            println!("{}", outcome(std::fs::read(path).map(drop)));
+            Ok(0)
+        }
+        ["call", plugin, method, params] => {
+            let params: Value = serde_json::from_str(params)?;
+            let request = json!({"plugin": plugin, "method": method, "params": params});
+            println!("{}", host.call("plugin.call", &request)?);
+            Ok(0)
+        }
+        // Keep using the API until killed.
+        ["poll"] => {
+            println!("polling");
+            loop {
+                host.call("core.info", &Value::Null)?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        // Wait for a signal, without handling it.
+        ["sleep"] => {
+            println!("sleeping");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            Ok(0)
+        }
+        _ => Err("unknown probe command".into()),
+    }
+}
+
+fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let id = std::env::var("WS_PLUGIN_NAME")?;
     let data = PathBuf::from(std::env::var("WS_PLUGIN_DATA_DIR")?);
     // SAFETY: the host passes the connection as fd 3, and nothing else owns it.
@@ -116,6 +188,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let registered = host.call("register", &json!({"id": id, "protocol": PROTOCOL_VERSION}))?;
     if let Some(error) = registered.get("error") {
         return Err(format!("not registered: {error}").into());
+    }
+
+    match std::env::var("WS_PLUGIN_MODE").as_deref() {
+        Ok("command") => return command(&mut host),
+        // Started for one call: answer it, then wait to be stopped.
+        Ok("call") => {
+            while let Some(message) = host.read()? {
+                if message.get("id").is_some() && message.get("method").is_some() {
+                    answer(&mut host, &message)?;
+                }
+            }
+            return Ok(0);
+        }
+        _ => {}
     }
 
     let script: Value = match std::fs::read(data.join("script.json")) {
@@ -157,13 +243,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 fn main() {
-    if let Err(e) = run() {
-        // stderr ends up in the daemon log as `[plugin:<id>]`.
-        eprintln!("{e}");
-        std::process::exit(1);
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            // stderr ends up in the daemon log as `[plugin:<id>]`.
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }

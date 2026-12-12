@@ -154,13 +154,24 @@ pub fn clean_repo(name: Option<&str>) -> Option<String> {
     })
 }
 
+#[cfg(test)]
 pub fn normalize_cli_args(args: &[String]) -> Vec<String> {
+    normalize_cli_args_with(args, &[])
+}
+
+/// Put `@workspace <cmd>` and `%repo <cmd>` in the order clap expects, for core and
+/// plugin commands.
+pub fn normalize_cli_args_with(args: &[String], plugin_commands: &[String]) -> Vec<String> {
     if args.is_empty() {
         return Vec::new();
     }
 
     let mut result = args.to_vec();
-    let known: HashSet<&str> = KNOWN_COMMANDS.iter().copied().collect();
+    let known: HashSet<&str> = KNOWN_COMMANDS
+        .iter()
+        .copied()
+        .chain(plugin_commands.iter().map(String::as_str))
+        .collect();
 
     let first = &result[0];
 

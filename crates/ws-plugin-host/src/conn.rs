@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use ws_plugin_api::protocol::{decode, encode, MAX_LINE_BYTES};
 use ws_plugin_api::{
     method_permission, ErrorCode, Gate, Message, Permission, ProtocolError, Request, Response,
@@ -109,6 +109,15 @@ impl Outbox {
         true
     }
 
+    /// Queue the host's own request behind the replies already waiting: it is not part of
+    /// a backlog the plugin caused, so the cap does not apply.
+    fn push_request(&self, line: String) {
+        let mut g = self.inner.lock().unwrap();
+        g.bytes += line.len();
+        g.queue.push_back((None, line));
+        self.cv.notify_one();
+    }
+
     pub fn overflowed(&self) -> bool {
         self.inner.lock().unwrap().overflowed
     }
@@ -141,6 +150,8 @@ pub struct Caller<'a> {
     pub policy: &'a Policy,
     /// Set once the plugin is being stopped; long work must give up.
     pub closing: &'a AtomicBool,
+    /// The plugins whose `plugin.call`s led here, outermost first.
+    pub chain: &'a [String],
 }
 
 /// Handles authorized requests. The core API dispatcher plugs in here.
@@ -173,6 +184,8 @@ pub struct ConnInfo {
     pub policy: Policy,
     /// The events this connection may subscribe to.
     pub events: BTreeSet<String>,
+    /// Who called, for an instance started by `plugin.call`.
+    pub chain: Vec<String>,
 }
 
 fn event_names(req: &Request) -> Result<Vec<String>, RpcError> {
@@ -203,13 +216,23 @@ fn read_line(r: &mut impl BufRead) -> Result<Option<String>, ProtocolError> {
 }
 
 /// Check the method's permission against the granted set (the single enforcement point).
-fn authorize(granted: &[Permission], method: &str) -> Result<(), RpcError> {
+fn authorize(granted: &[Permission], method: &str, params: &Value) -> Result<(), RpcError> {
     match method_permission(method) {
         None => Err(RpcError::new(
             ErrorCode::UnknownMethod,
             format!("unknown method '{method}'"),
         )),
-        Some(Gate::Open | Gate::PluginCall) => Ok(()), // plugin.call is checked per callee by its handler
+        Some(Gate::Open) => Ok(()),
+        Some(Gate::PluginCall) => match params["plugin"].as_str() {
+            Some(callee) if !granted.contains(&Permission::PluginCall(callee.to_string())) => {
+                Err(RpcError::new(
+                    ErrorCode::CapabilityDenied,
+                    format!("ws.plugin.call:{callee} not granted"),
+                ))
+            }
+            // A missing callee is the handler's to report.
+            _ => Ok(()),
+        },
         Some(Gate::Ws(p)) if granted.contains(&Permission::Ws(p)) => Ok(()),
         Some(Gate::Ws(p)) => Err(RpcError::new(
             ErrorCode::CapabilityDenied,
@@ -229,17 +252,20 @@ pub fn spawn_writer(mut socket: UnixStream, outbox: Arc<Outbox>) {
     });
 }
 
-/// Read loop: handshake first, then authorized requests. Runs until the plugin closes.
+/// Read loop: handshake first, then authorized requests. Runs until the plugin closes,
+/// or, when `call` holds a request (with id 1) for the plugin, until it answers.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     socket: UnixStream,
     info: ConnInfo,
     outbox: Arc<Outbox>,
     registered: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
-    handler: Arc<dyn RequestHandler>,
+    handler: &dyn RequestHandler,
     broker: Arc<Broker>,
     audit: Arc<AuditLog>,
-) {
+    mut call: Option<String>,
+) -> Option<Response> {
     let mut requests = Bucket::new(REQUEST_RATE);
     let mut denials = Bucket::new(DENIAL_RATE);
     let mut reader = BufReader::new(socket);
@@ -254,27 +280,30 @@ pub fn serve(
     let first = match read_line(&mut reader).map(|l| l.map(|l| decode(&l))) {
         Ok(Some(Ok(Message::Request(r)))) if r.method == "register" => r,
         _ => {
-            return fail(
+            fail(
                 0,
                 ErrorCode::InvalidRequest,
                 "the first message must be 'register'",
-            )
+            );
+            return None;
         }
     };
     let p = &first.params;
     if p["id"] != json!(info.id) {
-        return fail(
+        fail(
             first.id,
             ErrorCode::InvalidRequest,
             "register id does not match this plugin",
         );
+        return None;
     }
     if p["protocol"] != json!(PROTOCOL_VERSION) {
-        return fail(
+        fail(
             first.id,
             ErrorCode::VersionMismatch,
             &format!("host speaks protocol {PROTOCOL_VERSION}"),
         );
+        return None;
     }
     reply(Response::ok(
         first.id,
@@ -288,6 +317,11 @@ pub fn serve(
     ));
     broker.join(&info.id, Arc::clone(&outbox), info.events.clone());
     registered.store(true, Ordering::SeqCst);
+    let calling = call.is_some();
+    if let Some(line) = call.take() {
+        outbox.push_request(line);
+    }
+    let mut answer = None;
 
     loop {
         match read_line(&mut reader) {
@@ -313,7 +347,7 @@ pub fn serve(
                         );
                         continue;
                     }
-                    match authorize(&info.granted, &req.method) {
+                    match authorize(&info.granted, &req.method, &req.params) {
                         Ok(()) if req.method == "event.subscribe" => reply(
                             match event_names(&req)
                                 .and_then(|names| broker.subscribe(&info.id, &names))
@@ -337,6 +371,7 @@ pub fn serve(
                                 granted: &info.granted,
                                 policy: &info.policy,
                                 closing: &closing,
+                                chain: &info.chain,
                             };
                             reply(handler.handle(&caller, &req))
                         }
@@ -350,12 +385,17 @@ pub fn serve(
                         }
                     }
                 }
-                Ok(_) => {} // notifications and responses carry nothing to answer yet
+                Ok(Message::Response(response)) if calling && response.id == 1 => {
+                    answer = Some(response);
+                    break;
+                }
+                Ok(_) => {} // notifications and stray responses carry nothing to answer
                 Err(e) => fail(0, e.code(), &e.to_string()),
             },
         }
     }
     broker.leave(&info.id, &outbox);
+    answer
 }
 
 #[cfg(test)]
@@ -424,10 +464,10 @@ mod tests {
         for (own, methods) in table {
             for method in methods.split_whitespace() {
                 for (other, _) in table {
-                    let result = authorize(&[Permission::Ws(*other)], method);
+                    let result = authorize(&[Permission::Ws(*other)], method, &Value::Null);
                     assert_eq!(result.is_ok(), other == own, "{method} with {other:?}");
                 }
-                let denied = authorize(&[], method).unwrap_err();
+                let denied = authorize(&[], method, &Value::Null).unwrap_err();
                 assert_eq!(denied.code, ErrorCode::CapabilityDenied, "{method}");
             }
         }
@@ -436,14 +476,18 @@ mod tests {
     #[test]
     fn authorization_denies_ungranted_and_rejects_unknown_methods() {
         let granted = vec!["ws.workspaces.read".parse().unwrap()];
-        assert!(authorize(&granted, "workspace.list").is_ok());
-        assert!(authorize(&granted, "log.write").is_ok());
+        assert!(authorize(&granted, "workspace.list", &Value::Null).is_ok());
+        assert!(authorize(&granted, "log.write", &Value::Null).is_ok());
         assert_eq!(
-            authorize(&granted, "workspace.create").unwrap_err().code,
+            authorize(&granted, "workspace.create", &Value::Null)
+                .unwrap_err()
+                .code,
             ErrorCode::CapabilityDenied
         );
         assert_eq!(
-            authorize(&granted, "config.set").unwrap_err().code,
+            authorize(&granted, "config.set", &Value::Null)
+                .unwrap_err()
+                .code,
             ErrorCode::UnknownMethod
         );
     }

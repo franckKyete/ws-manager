@@ -122,6 +122,11 @@ impl Env {
     }
 
     pub fn install(&self, id: &str, script: Value, permissions: &[&str]) {
+        self.install_with(id, script, permissions, json!({}));
+    }
+
+    /// `extra` adds manifest fields, such as `commands` or `rpc_methods`.
+    pub fn install_with(&self, id: &str, script: Value, permissions: &[&str], extra: Value) {
         let sha = hex::encode(Sha256::digest(fs::read(PROBE).unwrap()));
         let events: &[&str] = match permissions.contains(&"ws.events") {
             true => &["workspace.created", "workspace.ended"],
@@ -132,8 +137,12 @@ impl Env {
             "entry": PROBE, "entry_sha256": sha,
             "events": events,
             "permissions": {"required": permissions}
-        })
-        .to_string();
+        });
+        let mut manifest = text;
+        for (key, value) in extra.as_object().unwrap() {
+            manifest[key] = value.clone();
+        }
+        let text = manifest.to_string();
         fs::create_dir_all(self.dirs.manifests()).unwrap();
         fs::write(self.dirs.manifest_file(id), &text).unwrap();
         let manifest = Manifest::from_json(&text).unwrap();
