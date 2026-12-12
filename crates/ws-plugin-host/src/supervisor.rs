@@ -11,9 +11,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use ws_plugin_api::permission::PROJECT_ROOTS;
 use ws_plugin_api::{Manifest, Permission, PROTOCOL_VERSION};
@@ -22,6 +23,7 @@ use crate::audit::{AuditLog, Event, Kind};
 use crate::conn::{
     serve, spawn_writer, Bucket, ConnInfo, NoApi, Outbox, RequestHandler, OUTBOX_BYTES,
 };
+use crate::events::{allowed_events, Broker};
 use crate::fsutil::create_private_dirs;
 use crate::grants::{Grant, GrantState, GrantStore};
 use crate::paths::PluginDirs;
@@ -77,6 +79,9 @@ pub struct SupervisorConfig {
     pub project_roots: Vec<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
     pub handler: Arc<dyn RequestHandler>,
+    pub broker: Arc<Broker>,
+    /// Kept current for `plugin.list`.
+    pub status: Arc<Mutex<Vec<PluginStatus>>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     pub connect_timeout: Duration,
     pub grace: Duration,
@@ -90,6 +95,8 @@ impl SupervisorConfig {
             project_roots: vec![],
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             handler: Arc::new(NoApi),
+            broker: Arc::default(),
+            status: Arc::default(),
             log: Arc::new(|m| eprintln!("{m}")),
             connect_timeout: Duration::from_secs(5),
             grace: Duration::from_secs(5),
@@ -104,6 +111,8 @@ struct Running {
     /// Set when the plugin is being stopped: no further requests are served.
     closing: Arc<AtomicBool>,
     registered: Arc<AtomicBool>,
+    /// `plugin.registered` has been published.
+    announced: bool,
     started: Instant,
     /// Set once the connection is gone while the process is still alive.
     disconnected: Arc<AtomicBool>,
@@ -278,6 +287,7 @@ impl Supervisor {
         for id in ids {
             self.try_start(&id, now);
         }
+        self.publish_status();
     }
 
     fn sandbox_problem(&mut self) -> Option<String> {
@@ -499,7 +509,9 @@ impl Supervisor {
             host_end.try_clone().map_err(|e| failed(&e))?,
             Arc::clone(&outbox),
         );
+        let events = allowed_events(m, &granted);
         let info = ConnInfo {
+            events,
             id: m.id.clone(),
             granted,
             data_dir,
@@ -514,6 +526,7 @@ impl Supervisor {
             Arc::clone(&disconnected),
         );
         let (handler, audit) = (Arc::clone(&self.cfg.handler), Arc::clone(&self.audit));
+        let broker = Arc::clone(&self.cfg.broker);
         std::thread::spawn(move || {
             serve(
                 host_end,
@@ -522,6 +535,7 @@ impl Supervisor {
                 reg,
                 stop_flag,
                 handler,
+                broker,
                 audit,
             );
             ob.close();
@@ -537,6 +551,7 @@ impl Supervisor {
             socket,
             closing,
             registered,
+            announced: false,
             started: now,
             disconnected,
             disconnected_at: None,
@@ -577,8 +592,21 @@ impl Supervisor {
         wait_all(&mut runs, TERM_GRACE);
         for (id, mut run) in runs {
             end(&mut run);
+            self.announce_gone(&id, &run);
             self.audit(&id, Kind::Stop, "stopped by host");
         }
+    }
+
+    fn announce_gone(&self, id: &str, run: &Running) {
+        if run.announced {
+            let params = json!({"plugin": id});
+            self.cfg.broker.publish("plugin.disconnected", params, None);
+        }
+    }
+
+    fn publish_status(&self) {
+        let status = self.status();
+        *self.cfg.status.lock().unwrap_or_else(|p| p.into_inner()) = status;
     }
 
     fn after_exit(&mut self, id: &str, now: Instant, ran_for: Duration) {
@@ -606,6 +634,11 @@ impl Supervisor {
             match &mut slot.phase {
                 Phase::Backoff(at) if now >= *at => self.try_start(&id, now),
                 Phase::Running(run) => {
+                    if !run.announced && run.registered.load(Ordering::SeqCst) {
+                        run.announced = true;
+                        let params = json!({"plugin": id});
+                        self.cfg.broker.publish("plugin.registered", params, None);
+                    }
                     let exited = run.child.try_wait().ok().flatten();
                     let stuck = !run.registered.load(Ordering::SeqCst)
                         && now.duration_since(run.started) > self.cfg.connect_timeout;
@@ -622,6 +655,10 @@ impl Supervisor {
                     }
                     let ran_for = now.duration_since(run.started);
                     end(run);
+                    if run.announced {
+                        let params = json!({"plugin": id});
+                        self.cfg.broker.publish("plugin.disconnected", params, None);
+                    }
                     let why = match exited {
                         Some(s) => format!("exited ({s})"),
                         None if flooded => "outbound queue overflow, restarting".to_string(),
@@ -635,6 +672,7 @@ impl Supervisor {
                 _ => {}
             }
         }
+        self.publish_status();
     }
 
     /// Re-evaluate after manifests or grants changed on disk: restart whatever lost or gained
@@ -663,6 +701,10 @@ impl Supervisor {
             .map(|(id, _)| id.clone())
             .collect();
         self.stop_many(&changed, REVOKE_GRACE);
+        for id in &changed {
+            let params = json!({"plugin": id});
+            self.cfg.broker.publish("grant.changed", params, None);
+        }
         for id in changed {
             if let Some(slot) = self.slots.get_mut(&id) {
                 slot.restart.reset();

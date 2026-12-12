@@ -1,7 +1,7 @@
 //! Unix domain socket IPC daemon and client for background and detachable workspace session management.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Mutex;
 
 use crossterm::{
     event::{
@@ -77,6 +78,26 @@ pub enum DaemonRequest {
         service: String,
     },
     StopAll,
+    /// The visible screen of a service as plain text.
+    GetScreen {
+        service: String,
+    },
+    /// Plain text `offset` lines back into the scrollback.
+    GetScrollback {
+        service: String,
+        offset: usize,
+    },
+    /// Follow a service's output; the connection then carries `Output` responses until
+    /// the client closes it.
+    StreamOutput {
+        service: String,
+    },
+    RegisterViewer {
+        viewer: String,
+    },
+    DetachViewer {
+        viewer: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +107,9 @@ pub struct ServiceInfo {
     pub port: u16,
     #[serde(default)]
     pub ports: Vec<u16>,
+    /// Total output bytes; a change means there is new output.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +128,16 @@ pub enum DaemonResponse {
         actual_offset: usize,
     },
     Success,
+    Screen {
+        lines: Vec<String>,
+        offset: usize,
+    },
+    Output {
+        data: Vec<u8>,
+    },
+    Viewers {
+        viewers: Vec<String>,
+    },
     Error {
         message: String,
     },
@@ -113,6 +147,70 @@ pub struct SessionDaemon {
     pub workspace_name: String,
     pub supervisor: Arc<ProcessSupervisor>,
     pub socket_path: PathBuf,
+    viewers: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// `<socket dir>/session.json`: how other processes discover a running session.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub workspace: String,
+    pub pid: u32,
+    pub socket: PathBuf,
+    pub started: u64,
+}
+
+impl SessionRecord {
+    pub fn path(socket: &Path) -> PathBuf {
+        socket.with_file_name("session.json")
+    }
+
+    fn write(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = Self::path(&self.socket);
+        let _ = std::fs::remove_file(&path);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(&serde_json::to_vec(self)?)
+    }
+}
+
+fn screen_of(supervisor: &ProcessSupervisor, service: &str, offset: usize) -> DaemonResponse {
+    let Some(s) = supervisor.services.get(service) else {
+        return DaemonResponse::Error {
+            message: format!("Service '{}' not found", service),
+        };
+    };
+    match s.buffer.try_write() {
+        Ok(mut buf) => {
+            let (lines, offset) = buf.text_rows(offset);
+            DaemonResponse::Screen { lines, offset }
+        }
+        Err(_) => DaemonResponse::Error {
+            message: "output buffer is busy, retry".to_string(),
+        },
+    }
+}
+
+/// Only processes of the daemon's own user namespace may drive a session. A sandboxed
+/// process (a plugin) lives in its own, and the socket sits inside project directories it
+/// may be able to read: connecting is not something Landlock can forbid.
+#[cfg(target_os = "linux")]
+fn trusted_peer(stream: &UnixStream) -> bool {
+    let Some(pid) = stream.peer_cred().ok().and_then(|c| c.pid()) else {
+        return false;
+    };
+    let namespace = |of: &str| std::fs::read_link(format!("/proc/{of}/ns/user")).ok();
+    let ours = namespace("self");
+    ours.is_some() && namespace(&pid.to_string()) == ours
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trusted_peer(_: &UnixStream) -> bool {
+    true
 }
 
 impl SessionDaemon {
@@ -125,6 +223,7 @@ impl SessionDaemon {
             workspace_name,
             supervisor,
             socket_path,
+            viewers: Arc::default(),
         }
     }
 
@@ -137,6 +236,15 @@ impl SessionDaemon {
         }
 
         let listener = UnixListener::bind(&self.socket_path)?;
+        SessionRecord {
+            workspace: self.workspace_name.clone(),
+            pid: std::process::id(),
+            socket: self.socket_path.clone(),
+            started: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        }
+        .write()?;
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
 
         loop {
@@ -146,11 +254,13 @@ impl SessionDaemon {
                 }
                 res = listener.accept() => {
                     match res {
+                        Ok((stream, _)) if !trusted_peer(&stream) => drop(stream),
                         Ok((stream, _)) => {
                             let supervisor = Arc::clone(&self.supervisor);
+                            let viewers = Arc::clone(&self.viewers);
                             let s_tx = shutdown_tx.clone();
                             tokio::spawn(async move {
-                                let _ = Self::handle_connection(stream, supervisor, s_tx).await;
+                                let _ = Self::handle_connection(stream, supervisor, viewers, s_tx).await;
                             });
                         }
                         Err(_) => {
@@ -163,12 +273,14 @@ impl SessionDaemon {
 
         self.supervisor.stop_all().await;
         let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_file(SessionRecord::path(&self.socket_path));
         Ok(())
     }
 
     async fn handle_connection(
         mut stream: UnixStream,
         supervisor: Arc<ProcessSupervisor>,
+        viewers: Arc<Mutex<BTreeSet<String>>>,
         shutdown_tx: tokio::sync::mpsc::Sender<()>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (reader, mut writer) = stream.split();
@@ -326,6 +438,53 @@ impl SessionDaemon {
                     should_stop_daemon = true;
                     DaemonResponse::Success
                 }
+                Ok(DaemonRequest::GetScreen { service }) => screen_of(&supervisor, &service, 0),
+                Ok(DaemonRequest::GetScrollback { service, offset }) => {
+                    screen_of(&supervisor, &service, offset)
+                }
+                Ok(DaemonRequest::RegisterViewer { viewer }) => {
+                    let mut set = viewers.lock().await;
+                    set.insert(viewer);
+                    DaemonResponse::Viewers {
+                        viewers: set.iter().cloned().collect(),
+                    }
+                }
+                Ok(DaemonRequest::DetachViewer { viewer }) => {
+                    let mut set = viewers.lock().await;
+                    set.remove(&viewer);
+                    DaemonResponse::Viewers {
+                        viewers: set.iter().cloned().collect(),
+                    }
+                }
+                Ok(DaemonRequest::StreamOutput { service }) => {
+                    if let Some(s) = supervisor.services.get(&service) {
+                        let mut raw_rx = s.raw_tx.subscribe();
+                        let mut gone = [0u8; 64];
+                        send(&mut writer, &DaemonResponse::Success).await?;
+                        loop {
+                            tokio::select! {
+                                msg = raw_rx.recv() => match msg {
+                                    Ok(data) => {
+                                        send(&mut writer, &DaemonResponse::Output { data }).await?;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                    Err(_) => break,
+                                },
+                                // Anything read here is ignored; EOF ends the stream.
+                                res = buf_reader.read(&mut gone) => {
+                                    if !matches!(res, Ok(n) if n > 0) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    } else {
+                        DaemonResponse::Error {
+                            message: format!("Service '{}' not found", service),
+                        }
+                    }
+                }
                 Err(e) => DaemonResponse::Error {
                     message: e.to_string(),
                 },
@@ -366,10 +525,22 @@ impl SessionDaemon {
                 status: status_str,
                 port,
                 ports,
+                seq: s.output_bytes.load(Ordering::Relaxed),
             });
         }
         svcs
     }
+}
+
+async fn send(
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    resp: &DaemonResponse,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut line = serde_json::to_vec(resp)?;
+    line.push(b'\n');
+    writer.write_all(&line).await?;
+    writer.flush().await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

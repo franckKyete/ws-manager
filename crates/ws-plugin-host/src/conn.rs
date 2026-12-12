@@ -2,7 +2,7 @@
 //! fd the plugin was spawned with, so there is no token. A bounded outbox keeps a slow
 //! plugin from stalling the host.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use ws_plugin_api::{
 };
 
 use crate::audit::{AuditLog, Event, Kind};
+use crate::events::Broker;
 
 pub const OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 pub const RPC_TIMEOUT_MS: u64 = 30_000;
@@ -116,7 +117,7 @@ impl Outbox {
         self.cv.notify_all();
     }
 
-    fn pop(&self) -> Option<String> {
+    pub(crate) fn pop(&self) -> Option<String> {
         let mut g = self.inner.lock().unwrap();
         loop {
             if let Some((_, line)) = g.queue.pop_front() {
@@ -155,6 +156,17 @@ pub struct ConnInfo {
     pub id: String,
     pub granted: Vec<Permission>,
     pub data_dir: PathBuf,
+    /// The events this connection may subscribe to.
+    pub events: BTreeSet<String>,
+}
+
+fn event_names(req: &Request) -> Result<Vec<String>, RpcError> {
+    serde_json::from_value(req.params["events"].clone()).map_err(|_| {
+        RpcError::new(
+            ErrorCode::InvalidRequest,
+            "'events' must be a list of event names",
+        )
+    })
 }
 
 fn read_line(r: &mut impl BufRead) -> Result<Option<String>, ProtocolError> {
@@ -210,6 +222,7 @@ pub fn serve(
     registered: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
     handler: Arc<dyn RequestHandler>,
+    broker: Arc<Broker>,
     audit: Arc<AuditLog>,
 ) {
     let mut requests = Bucket::new(REQUEST_RATE);
@@ -258,6 +271,7 @@ pub fn serve(
             "limits": {"max_message_bytes": MAX_LINE_BYTES, "rpc_timeout_ms": RPC_TIMEOUT_MS},
         }),
     ));
+    broker.join(&info.id, Arc::clone(&outbox), info.events.clone());
     registered.store(true, Ordering::SeqCst);
 
     loop {
@@ -285,6 +299,23 @@ pub fn serve(
                         continue;
                     }
                     match authorize(&info.granted, &req.method) {
+                        Ok(()) if req.method == "event.subscribe" => reply(
+                            match event_names(&req)
+                                .and_then(|names| broker.subscribe(&info.id, &names))
+                            {
+                                Ok(()) => Response::ok(req.id, json!({})),
+                                Err(e) => Response::err(req.id, e),
+                            },
+                        ),
+                        Ok(()) if req.method == "event.unsubscribe" => {
+                            reply(match event_names(&req) {
+                                Ok(names) => {
+                                    broker.unsubscribe(&info.id, &names);
+                                    Response::ok(req.id, json!({}))
+                                }
+                                Err(e) => Response::err(req.id, e),
+                            })
+                        }
                         Ok(()) => reply(handler.handle(&info.id, &info.granted, &req)),
                         Err(e) => {
                             if e.code == ErrorCode::CapabilityDenied && denials.take(Instant::now())
@@ -301,6 +332,7 @@ pub fn serve(
             },
         }
     }
+    broker.leave(&info.id, &outbox);
 }
 
 #[cfg(test)]
@@ -334,6 +366,48 @@ mod tests {
         assert!(o.push("x".repeat(60) + "\n", None));
         assert!(!o.push("y".repeat(60) + "\n", None));
         assert!(o.overflowed());
+    }
+
+    #[test]
+    fn capability_matrix_each_method_needs_exactly_its_own_permission() {
+        use ws_plugin_api::WsPermission::{self, *};
+        let table: &[(WsPermission, &str)] = &[
+            (
+                WorkspacesRead,
+                "core.info core.paths core.stats project.list project.get workspace.list \
+                 workspace.get workspace.status repo.list git.status git.branches env.get \
+                 lifecycle.status plugin.list plugin.info",
+            ),
+            (
+                WorkspacesWrite,
+                "project.init project.add project.fetch project.sync project.register \
+                 project.unregister workspace.create workspace.end repo.add repo.remove \
+                 repo.lock repo.unlock env.sync",
+            ),
+            (GitWrite, "git.push git.pull"),
+            (ExecRun, "workspace.exec lifecycle.run"),
+            (ProcessRead, "process.list process.get process.state"),
+            (
+                ProcessOutput,
+                "process.output process.screen process.scrollback",
+            ),
+            (
+                ProcessControl,
+                "process.start process.stop process.restart process.attach process.detach",
+            ),
+            (ProcessInput, "process.input"),
+            (Events, "event.subscribe event.unsubscribe"),
+        ];
+        for (own, methods) in table {
+            for method in methods.split_whitespace() {
+                for (other, _) in table {
+                    let result = authorize(&[Permission::Ws(*other)], method);
+                    assert_eq!(result.is_ok(), other == own, "{method} with {other:?}");
+                }
+                let denied = authorize(&[], method).unwrap_err();
+                assert_eq!(denied.code, ErrorCode::CapabilityDenied, "{method}");
+            }
+        }
     }
 
     #[test]

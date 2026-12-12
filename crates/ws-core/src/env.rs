@@ -23,7 +23,24 @@ lazy_static::lazy_static! {
 
 pub struct EnvEngine;
 
+thread_local! {
+    static HIDE_HOST_ENV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl EnvEngine {
+    /// Run `f` with `${ENV:...}` resolving to its fallback only, for callers that must not
+    /// learn anything from this process's environment.
+    pub fn without_host_env<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HIDE_HOST_ENV.set(self.0);
+            }
+        }
+        let _restore = Restore(HIDE_HOST_ENV.replace(true));
+        f()
+    }
+
     pub fn get_workspace_slot(workspaces_dir: &Path, workspace_name: &str) -> u16 {
         let ws_dir = workspaces_dir.join(workspace_name);
         let s_path = ws_dir.join(".ws").join("services.json");
@@ -286,7 +303,10 @@ impl EnvEngine {
             .replace_all(&result, |caps: &regex::Captures| {
                 let key = &caps[1];
                 let fallback = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                std::env::var(key).unwrap_or_else(|_| fallback.to_string())
+                let host = (!HIDE_HOST_ENV.get())
+                    .then(|| std::env::var(key).ok())
+                    .flatten();
+                host.unwrap_or_else(|| fallback.to_string())
             })
             .to_string();
 

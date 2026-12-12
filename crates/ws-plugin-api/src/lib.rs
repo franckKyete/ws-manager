@@ -5,6 +5,7 @@
 pub mod manifest;
 pub mod permission;
 pub mod protocol;
+pub mod session;
 
 pub use manifest::{CommandSpec, Limits, Manifest, ManifestError, PermissionSet};
 pub use permission::{method_permission, Gate, Permission, PermissionError, Risk, WsPermission};

@@ -47,7 +47,10 @@ fn plugin_runtime() -> Option<Box<dyn PluginRuntime>> {
         .chain(["plugin".to_string()])
         .collect();
     let roots = || ws_core::registry::list_registered_projects(None, false);
-    Some(Box::new(HostRuntime::new(config, Box::new(roots))))
+    Some(Box::new(HostRuntime::new(
+        config,
+        std::sync::Arc::new(roots),
+    )))
 }
 
 /// Plugins need the Linux sandbox.

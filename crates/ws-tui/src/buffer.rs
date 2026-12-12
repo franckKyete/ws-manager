@@ -94,6 +94,17 @@ impl VirtualLineBuffer {
         (rows, actual_offset)
     }
 
+    /// Plain-text rows of the screen, `offset` lines back into the scrollback, without
+    /// resizing the terminal. Returns `(rows, actual_offset)`.
+    pub fn text_rows(&mut self, offset: usize) -> (Vec<String>, usize) {
+        let cols = self.parser.screen().size().1;
+        self.parser.set_scrollback(offset);
+        let actual = self.parser.screen().scrollback();
+        let rows = self.parser.screen().rows(0, cols).collect();
+        self.parser.set_scrollback(0);
+        (rows, actual)
+    }
+
     pub fn scrollback_count(&self) -> usize {
         self.parser.screen().scrollback()
     }
