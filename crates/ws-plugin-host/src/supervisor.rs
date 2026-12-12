@@ -2,34 +2,27 @@
 //! socketpair on fd 3, back off on crashes, restart on grant changes, shut down cleanly.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use ws_plugin_api::permission::PROJECT_ROOTS;
-use ws_plugin_api::{Manifest, Permission, PROTOCOL_VERSION};
+use ws_plugin_api::Manifest;
 
 use crate::audit::{AuditLog, Event, Kind};
-use crate::conn::{
-    serve, spawn_writer, Bucket, ConnInfo, NoApi, Outbox, RequestHandler, OUTBOX_BYTES,
-};
-use crate::events::{allowed_events, Broker};
-use crate::fsutil::create_private_dirs;
+use crate::conn::{serve, spawn_writer, Bucket, NoApi, Outbox, RequestHandler, OUTBOX_BYTES};
+use crate::events::Broker;
 use crate::grants::{Grant, GrantState, GrantStore};
+use crate::launch::{prepare, LaunchContext, SpawnError};
 use crate::paths::PluginDirs;
-use crate::policy::{Policy, PolicyContext};
 use crate::registry::Registry;
-use crate::sandbox::{check_support, confine};
+use crate::sandbox::check_support;
 
 /// Crash backoff schedule: 1s, 2s, 5s, 10s, 30s, 60s.
 pub const BACKOFF_SECS: [u64; 6] = [1, 2, 5, 10, 30, 60];
@@ -40,7 +33,6 @@ const DISCONNECT_GRACE: Duration = Duration::from_secs(1);
 const MAX_LOG_LINE: u64 = 4096;
 /// Sustained stderr lines per second and burst.
 const LOG_RATE: (f64, f64) = (50.0, 500.0);
-const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 /// How long a revoked or reconfigured plugin gets to wind down (its API access is cut at once).
 const REVOKE_GRACE: Duration = Duration::from_secs(1);
 const TERM_GRACE: Duration = Duration::from_millis(500);
@@ -146,14 +138,6 @@ pub struct PluginStatus {
     pub registered: bool,
 }
 
-#[derive(Debug)]
-enum SpawnError {
-    /// Configuration problem: retrying will not help.
-    Refused(String),
-    /// Possibly transient: goes through crash backoff.
-    Failed(String),
-}
-
 pub struct Supervisor {
     cfg: SupervisorConfig,
     grants: GrantStore,
@@ -161,44 +145,6 @@ pub struct Supervisor {
     slots: BTreeMap<String, Slot>,
     /// `None` until first probed.
     unsupported: Option<Option<String>>,
-    /// Keeps fd 3 occupied in the daemon, so the exec-status pipe `Command` creates can never
-    /// land on the number the plugin's socket is moved to.
-    _fd3: Option<File>,
-}
-
-/// Read the entry binary once, from one descriptor: a regular file of bounded size.
-fn read_entry(path: &str) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        // Never block on a FIFO swapped in for the binary.
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
-        return Err(std::io::Error::other(
-            "not a regular file of a reasonable size",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_ENTRY_BYTES).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Write the verified bytes where no plugin grant can reach, so what runs is exactly what
-/// was hashed even if the original is swapped meanwhile.
-fn verified_copy(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    create_private_dirs(dir)?;
-    let path = dir.join(name);
-    // A still-running older instance keeps its own inode; never write into it.
-    let _ = std::fs::remove_file(&path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&path)?;
-    file.write_all(bytes)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o500))?;
-    Ok(path)
 }
 
 fn wait_all(runs: &mut [(String, Running)], limit: Duration) {
@@ -226,7 +172,7 @@ fn end(run: &mut Running) {
 
 /// Forward a plugin's stderr, line by line, without letting it grow memory, flood the
 /// daemon log or inject terminal escapes into it.
-fn forward_log(stderr: impl Read, id: &str, log: &(dyn Fn(String) + Send + Sync)) {
+pub(crate) fn forward_log(stderr: impl Read, id: &str, log: &(dyn Fn(String) + Send + Sync)) {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
     let mut bucket = Bucket::new(LOG_RATE);
@@ -267,7 +213,6 @@ impl Supervisor {
             audit,
             slots: BTreeMap::new(),
             unsupported: None,
-            _fd3: File::open("/dev/null").ok(),
         }
     }
 
@@ -427,86 +372,23 @@ impl Supervisor {
     }
 
     fn spawn(&self, m: &Manifest, now: Instant) -> Result<Running, SpawnError> {
-        let refused = |e: &dyn std::fmt::Display| SpawnError::Refused(e.to_string());
         let failed = |e: &dyn std::fmt::Display| SpawnError::Failed(e.to_string());
-        let bytes =
-            read_entry(&m.entry).map_err(|e| refused(&format!("cannot read {}: {e}", m.entry)))?;
-        if hex::encode(Sha256::digest(&bytes)) != m.entry_sha256 {
-            return Err(refused(
-                &"binary does not match entry_sha256 in the manifest",
-            ));
-        }
-        let record = self
-            .grants
-            .load()
-            .map_err(|e| refused(&e))?
-            .remove(&m.id)
-            .ok_or_else(|| refused(&"no grant"))?;
-        if record.revoked {
-            return Err(refused(&"revoked"));
-        }
-        let requested: Vec<Permission> = m.all_permissions().cloned().collect();
-        let granted: Vec<Permission> = record
-            .granted
-            .into_iter()
-            .filter(|p| requested.contains(p))
-            .collect();
-
-        let ctx = PolicyContext {
+        let ctx = LaunchContext {
             dirs: self.cfg.dirs.clone(),
             project_roots: self.cfg.project_roots.clone(),
             runtime_dir: self.cfg.runtime_dir.clone(),
         };
-        let mut policy = Policy::for_plugin(m, &granted, &ctx).map_err(|e| refused(&e))?;
-        let copy_dir = self.cfg.dirs.config.join("plugin-bin").join(&m.id);
-        let entry = Path::new(&m.entry);
-        let name = entry
-            .file_name()
-            .ok_or_else(|| refused(&"entry has no file name"))?;
-        let verified = verified_copy(&copy_dir, name, &bytes).map_err(|e| failed(&e))?;
-        // What runs on the plugin's behalf gets its grants, not its private binary.
-        let connection_policy = policy.clone();
-        policy.read_exec.push(copy_dir);
-        let data_dir = self.cfg.dirs.plugin_data(&m.id);
-        let staging = self.cfg.dirs.data.join("sandbox").join(&m.id);
-        create_private_dirs(&data_dir).map_err(|e| failed(&e))?;
-        create_private_dirs(&staging).map_err(|e| failed(&e))?;
-
-        let (host_end, plugin_end) = UnixStream::pair().map_err(|e| failed(&e))?;
-        let mut cmd = Command::new(&verified);
-        confine(&mut cmd, &policy, &staging).map_err(|e| refused(&e))?;
-        cmd.env("WS_PLUGIN_NAME", &m.id)
-            .env("WS_PLUGIN_PROTOCOL", PROTOCOL_VERSION.to_string())
-            .env("WS_PLUGIN_DATA_DIR", &data_dir)
-            // Resources shipped next to the binary are read from here.
-            .env(
-                "WS_PLUGIN_INSTALL_DIR",
-                entry.parent().unwrap_or(Path::new("/")),
-            )
+        let mut prepared = prepare(&ctx, m)?;
+        prepared
+            .cmd
+            .env("WS_PLUGIN_MODE", "daemon")
             // Terminal signals to the daemon are not the plugin's: it is stopped by us.
             .process_group(0)
-            .current_dir(&data_dir)
+            .current_dir(&prepared.info.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        // Runs after the sandbox hook, which marks every descriptor close-on-exec.
-        let fd = plugin_end.as_raw_fd();
-        unsafe {
-            cmd.pre_exec(move || {
-                // dup2 onto itself would keep close-on-exec set.
-                let r = if fd == 3 {
-                    libc::fcntl(3, libc::F_SETFD, 0)
-                } else {
-                    libc::dup2(fd, 3)
-                };
-                if r < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().map_err(|e| failed(&e))?;
-        drop(plugin_end);
+        let (mut child, host_end, info) = prepared.spawn()?;
 
         let outbox = Outbox::new(OUTBOX_BYTES);
         let registered = Arc::new(AtomicBool::new(false));
@@ -514,14 +396,6 @@ impl Supervisor {
             host_end.try_clone().map_err(|e| failed(&e))?,
             Arc::clone(&outbox),
         );
-        let events = allowed_events(m, &granted);
-        let info = ConnInfo {
-            policy: connection_policy,
-            events,
-            id: m.id.clone(),
-            granted,
-            data_dir,
-        };
         let disconnected = Arc::new(AtomicBool::new(false));
         let closing = Arc::new(AtomicBool::new(false));
         let socket = host_end.try_clone().map_err(|e| failed(&e))?;
@@ -540,9 +414,10 @@ impl Supervisor {
                 Arc::clone(&ob),
                 reg,
                 stop_flag,
-                handler,
+                &*handler,
                 broker,
                 audit,
+                None,
             );
             ob.close();
             gone.store(true, Ordering::SeqCst);

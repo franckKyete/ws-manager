@@ -141,6 +141,8 @@ pub struct Caller<'a> {
     pub policy: &'a Policy,
     /// Set once the plugin is being stopped; long work must give up.
     pub closing: &'a AtomicBool,
+    /// The plugins whose `plugin.call`s led here, outermost first.
+    pub chain: &'a [String],
 }
 
 /// Handles authorized requests. The core API dispatcher plugs in here.
@@ -173,6 +175,8 @@ pub struct ConnInfo {
     pub policy: Policy,
     /// The events this connection may subscribe to.
     pub events: BTreeSet<String>,
+    /// Who called, for an instance started by `plugin.call`.
+    pub chain: Vec<String>,
 }
 
 fn event_names(req: &Request) -> Result<Vec<String>, RpcError> {
@@ -229,17 +233,20 @@ pub fn spawn_writer(mut socket: UnixStream, outbox: Arc<Outbox>) {
     });
 }
 
-/// Read loop: handshake first, then authorized requests. Runs until the plugin closes.
+/// Read loop: handshake first, then authorized requests. Runs until the plugin closes,
+/// or, when `call` holds a request (with id 1) for the plugin, until it answers.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     socket: UnixStream,
     info: ConnInfo,
     outbox: Arc<Outbox>,
     registered: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
-    handler: Arc<dyn RequestHandler>,
+    handler: &dyn RequestHandler,
     broker: Arc<Broker>,
     audit: Arc<AuditLog>,
-) {
+    mut call: Option<String>,
+) -> Option<Response> {
     let mut requests = Bucket::new(REQUEST_RATE);
     let mut denials = Bucket::new(DENIAL_RATE);
     let mut reader = BufReader::new(socket);
@@ -254,27 +261,30 @@ pub fn serve(
     let first = match read_line(&mut reader).map(|l| l.map(|l| decode(&l))) {
         Ok(Some(Ok(Message::Request(r)))) if r.method == "register" => r,
         _ => {
-            return fail(
+            fail(
                 0,
                 ErrorCode::InvalidRequest,
                 "the first message must be 'register'",
-            )
+            );
+            return None;
         }
     };
     let p = &first.params;
     if p["id"] != json!(info.id) {
-        return fail(
+        fail(
             first.id,
             ErrorCode::InvalidRequest,
             "register id does not match this plugin",
         );
+        return None;
     }
     if p["protocol"] != json!(PROTOCOL_VERSION) {
-        return fail(
+        fail(
             first.id,
             ErrorCode::VersionMismatch,
             &format!("host speaks protocol {PROTOCOL_VERSION}"),
         );
+        return None;
     }
     reply(Response::ok(
         first.id,
@@ -288,6 +298,11 @@ pub fn serve(
     ));
     broker.join(&info.id, Arc::clone(&outbox), info.events.clone());
     registered.store(true, Ordering::SeqCst);
+    let calling = call.is_some();
+    if let Some(line) = call.take() {
+        outbox.push(line, None);
+    }
+    let mut answer = None;
 
     loop {
         match read_line(&mut reader) {
@@ -337,6 +352,7 @@ pub fn serve(
                                 granted: &info.granted,
                                 policy: &info.policy,
                                 closing: &closing,
+                                chain: &info.chain,
                             };
                             reply(handler.handle(&caller, &req))
                         }
@@ -350,12 +366,17 @@ pub fn serve(
                         }
                     }
                 }
-                Ok(_) => {} // notifications and responses carry nothing to answer yet
+                Ok(Message::Response(response)) if calling && response.id == 1 => {
+                    answer = Some(response);
+                    break;
+                }
+                Ok(_) => {} // notifications and stray responses carry nothing to answer
                 Err(e) => fail(0, e.code(), &e.to_string()),
             },
         }
     }
     broker.leave(&info.id, &outbox);
+    answer
 }
 
 #[cfg(test)]

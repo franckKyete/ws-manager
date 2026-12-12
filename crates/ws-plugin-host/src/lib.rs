@@ -10,6 +10,7 @@ pub mod consent;
 pub mod events;
 pub mod gitops;
 pub mod grants;
+pub mod launch;
 pub mod ops;
 pub mod paths;
 pub mod policy;

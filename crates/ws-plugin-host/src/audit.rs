@@ -26,6 +26,7 @@ pub enum Kind {
     Stop,
     Denied,
     SandboxFailure,
+    Call,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

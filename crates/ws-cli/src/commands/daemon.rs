@@ -41,11 +41,7 @@ fn plugin_runtime() -> Option<Box<dyn PluginRuntime>> {
     use ws_plugin_host::supervisor::SupervisorConfig;
 
     let mut config = SupervisorConfig::new(PluginDirs::from_user_dirs()?);
-    config.reserved = crate::helpers::KNOWN_COMMANDS
-        .iter()
-        .map(|c| c.to_string())
-        .chain(["plugin".to_string()])
-        .collect();
+    config.reserved = crate::commands::plugin::reserved_names();
     let roots = || ws_core::registry::list_registered_projects(None, false);
     Some(Box::new(HostRuntime::new(
         config,

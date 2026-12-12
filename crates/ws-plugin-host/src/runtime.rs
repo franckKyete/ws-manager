@@ -1,6 +1,6 @@
 //! Adapter that lets the daemon loop drive the supervisor.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use ws_core::plugin::PluginRuntime;
@@ -10,10 +10,50 @@ use std::sync::Arc;
 
 use crate::api::{CoreApi, Roots};
 
+use crate::launch::{self, LaunchContext};
+use crate::registry::Registry;
 use crate::supervisor::{Supervisor, SupervisorConfig};
 use crate::watch::Watcher;
 
 const ROOTS_REFRESH: Duration = Duration::from_secs(30);
+
+fn core_api(cfg: &SupervisorConfig, roots: &Roots) -> CoreApi {
+    CoreApi {
+        dirs: cfg.dirs.clone(),
+        roots: Arc::clone(roots),
+        status: Arc::clone(&cfg.status),
+        log: Arc::clone(&cfg.log),
+        ws: cfg.ws.clone(),
+        owned: Default::default(),
+        runtime_dir: cfg.runtime_dir.clone(),
+    }
+}
+
+/// Run a plugin's CLI command in this process, with or without a daemon around, and
+/// return its exit code.
+pub fn run_plugin_command(
+    cfg: SupervisorConfig,
+    project_roots: Roots,
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<i32, String> {
+    let reserved: Vec<&str> = cfg.reserved.iter().map(String::as_str).collect();
+    let registry = Registry::discover(&cfg.dirs.manifests(), &reserved)
+        .map_err(|e| format!("manifests: {e}"))?;
+    let manifest = registry
+        .plugins
+        .values()
+        .find(|m| m.commands.iter().any(|c| c.name == command))
+        .ok_or_else(|| format!("no plugin provides '{command}'"))?;
+    let api = core_api(&cfg, &project_roots);
+    let ctx = LaunchContext {
+        dirs: cfg.dirs.clone(),
+        project_roots: project_roots(),
+        runtime_dir: cfg.runtime_dir.clone(),
+    };
+    launch::run_command(&ctx, manifest, command, args, cwd, &api)
+}
 
 pub struct HostRuntime {
     sup: Supervisor,
@@ -30,14 +70,7 @@ pub struct HostRuntime {
 impl HostRuntime {
     /// Serves the core API to the plugins and feeds them events.
     pub fn new(mut cfg: SupervisorConfig, project_roots: Roots) -> Self {
-        cfg.handler = Arc::new(CoreApi {
-            dirs: cfg.dirs.clone(),
-            roots: Arc::clone(&project_roots),
-            status: Arc::clone(&cfg.status),
-            log: Arc::clone(&cfg.log),
-            ws: cfg.ws.clone(),
-            owned: Default::default(),
-        });
+        cfg.handler = Arc::new(core_api(&cfg, &project_roots));
         let watcher = Watcher::new(Arc::clone(&cfg.broker), Arc::clone(&project_roots));
         let watched = [cfg.dirs.manifests(), cfg.dirs.grants_file()];
         Self {

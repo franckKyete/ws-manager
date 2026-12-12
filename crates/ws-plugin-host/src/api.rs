@@ -20,12 +20,15 @@ use ws_core::{WorkspaceManager, WorkspaceMetadata};
 use ws_plugin_api::session::{SessionClient, SessionRequest, SessionResponse};
 use ws_plugin_api::{ErrorCode, Permission, Request, Response, RpcError, PROTOCOL_VERSION};
 
+use crate::audit::{AuditLog, Event, Kind};
 use crate::conn::{Caller, RequestHandler};
 use crate::fsutil::create_private_dirs;
 use crate::gitops::{remote_port, Mirror};
+use crate::launch::{self, check_grant, LaunchContext};
 use crate::ops::{argument, command_line, covers, run, Owned, Sandboxed};
 use crate::paths::PluginDirs;
 use crate::policy::Policy;
+use crate::registry::Registry;
 use crate::remotes::RemoteStore;
 use crate::sandbox::confine;
 use crate::supervisor::PluginStatus;
@@ -34,6 +37,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_GIT_OUTPUT: u64 = 1024 * 1024;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_LOG_CHARS: usize = 4096;
+/// How many plugins deep a `plugin.call` chain may go.
+pub const MAX_CALL_DEPTH: usize = 8;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_METADATA_BYTES: u64 = 256 * 1024;
 
@@ -185,6 +190,8 @@ pub struct CoreApi {
     /// The `ws` executable that performs mutations inside the caller's sandbox.
     pub ws: PathBuf,
     pub owned: Owned,
+    /// `$XDG_RUNTIME_DIR`, which plugins started by `plugin.call` must not reach.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl CoreApi {
@@ -563,6 +570,7 @@ impl CoreApi {
             granted: caller.granted,
             policy: &policy,
             closing: caller.closing,
+            chain: caller.chain,
         };
         let from = mirror.path.display().to_string();
         let tracking = format!("refs/remotes/origin/{branch}");
@@ -581,6 +589,67 @@ impl CoreApi {
             }
         }
         Ok(())
+    }
+
+    /// `plugin.call`: ask another plugin to run one of the methods it declares.
+    fn call(&self, caller: &Caller, req: &Request) -> Reply {
+        let callee = param(req, "plugin")?;
+        let method = param(req, "method")?;
+        let wanted = Permission::PluginCall(callee.to_string());
+        if !caller.granted.contains(&wanted) {
+            let audit = AuditLog::new(self.dirs.audit_file());
+            let _ = audit.record(&Event::now(caller.id, Kind::Denied, wanted.to_string()));
+            return Err(err(
+                ErrorCode::CapabilityDenied,
+                format!("{wanted} not granted"),
+            ));
+        }
+        let mut chain = caller.chain.to_vec();
+        chain.push(caller.id.to_string());
+        if chain.iter().any(|id| id == callee) {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!("call cycle: {} -> {callee}", chain.join(" -> ")),
+            ));
+        }
+        if chain.len() > MAX_CALL_DEPTH {
+            return Err(err(
+                ErrorCode::Conflict,
+                "plugin calls are nested too deeply",
+            ));
+        }
+        let registry = Registry::discover(&self.dirs.manifests(), &[])
+            .map_err(|e| err(ErrorCode::Internal, format!("manifests: {e}")))?;
+        let manifest = registry
+            .plugins
+            .get(callee)
+            .ok_or_else(|| not_found(format!("plugin '{callee}'")))?;
+        if !manifest.rpc_methods.iter().any(|m| m == method) {
+            return Err(err(
+                ErrorCode::UnknownMethod,
+                format!("{callee} does not declare '{method}'"),
+            ));
+        }
+        check_grant(&self.dirs, manifest)
+            .map_err(|why| err(ErrorCode::Unavailable, format!("{callee}: {why}")))?;
+        let audit = AuditLog::new(self.dirs.audit_file());
+        let detail = format!("{method} by {}", caller.id);
+        let _ = audit.record(&Event::now(callee, Kind::Call, detail));
+        let ctx = LaunchContext {
+            dirs: self.dirs.clone(),
+            project_roots: (self.roots)(),
+            runtime_dir: self.runtime_dir.clone(),
+        };
+        launch::call(
+            &ctx,
+            manifest,
+            chain,
+            method,
+            &req.params["params"],
+            self,
+            caller.closing,
+            &*self.log,
+        )
     }
 
     /// Start, stop, type into or watch a process.
@@ -651,6 +720,7 @@ impl CoreApi {
         }
         match req.method.as_str() {
             "git.push" | "git.pull" => self.sync_remote(caller, req),
+            "plugin.call" => self.call(caller, req),
             "process.start" | "process.stop" | "process.restart" | "process.input"
             | "process.attach" | "process.detach" => self.control(caller, req),
             // Registering widens what `${PROJECT_ROOTS}` covers for every plugin.

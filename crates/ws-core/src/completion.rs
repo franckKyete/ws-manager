@@ -1156,7 +1156,54 @@ pub fn query_completions(query_type: &str, target: Option<&str>) -> Vec<String> 
     }
 }
 
+/// Add plugin commands, as `(name, about)`, to a completion script. With none, the
+/// script is returned unchanged.
+pub fn add_plugin_commands(script: &str, commands: &[(String, String)]) -> String {
+    // Plugin text ends up inside shell quotes.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !"'\"`$\\:".contains(*c) && !c.is_control())
+            .collect()
+    };
+    let mut out = script.to_string();
+    if commands.is_empty() {
+        return out;
+    }
+    let zsh = "        'completion:Generate or install shell completion scripts'\n";
+    let bash = "local commands=\"";
+    if script.starts_with("#compdef") {
+        let lines: String = commands
+            .iter()
+            .map(|(n, a)| format!("        '{}:{}'\n", clean(n), clean(a)))
+            .collect();
+        out = out.replacen(zsh, &format!("{lines}{zsh}"), 1);
+    } else if script.contains(bash) {
+        let names: String = commands
+            .iter()
+            .map(|(n, _)| format!("{} ", clean(n)))
+            .collect();
+        out = out.replacen(bash, &format!("{bash}{names}"), 1);
+    } else {
+        for (name, about) in commands {
+            out += &format!(
+                "complete -c ws -n \"__fish_use_subcommand\" -a \"{}\" -d \"{}\"\n",
+                clean(name),
+                clean(about)
+            );
+        }
+    }
+    out
+}
+
 pub fn install_completion(shell: Option<&str>) -> std::io::Result<(bool, String)> {
+    install_completion_with(shell, &[])
+}
+
+/// [`install_completion`], with plugin commands included.
+pub fn install_completion_with(
+    shell: Option<&str>,
+    commands: &[(String, String)],
+) -> std::io::Result<(bool, String)> {
     let detected_shell = shell
         .map(|s| s.to_string())
         .or_else(|| {
@@ -1174,7 +1221,10 @@ pub fn install_completion(shell: Option<&str>) -> std::io::Result<(bool, String)
         let zsh_dir = home.join(".zsh").join("completions");
         fs::create_dir_all(&zsh_dir)?;
         let comp_file = zsh_dir.join("_ws");
-        fs::write(&comp_file, ZSH_COMPLETION_TEMPLATE)?;
+        fs::write(
+            &comp_file,
+            add_plugin_commands(ZSH_COMPLETION_TEMPLATE, commands),
+        )?;
         Ok((
             true,
             format!(
@@ -1190,7 +1240,10 @@ pub fn install_completion(shell: Option<&str>) -> std::io::Result<(bool, String)
             .join("completions");
         fs::create_dir_all(&bash_dir)?;
         let comp_file = bash_dir.join("ws");
-        fs::write(&comp_file, BASH_COMPLETION_TEMPLATE)?;
+        fs::write(
+            &comp_file,
+            add_plugin_commands(BASH_COMPLETION_TEMPLATE, commands),
+        )?;
         Ok((
             true,
             format!(
@@ -1202,7 +1255,10 @@ pub fn install_completion(shell: Option<&str>) -> std::io::Result<(bool, String)
         let fish_dir = home.join(".config").join("fish").join("completions");
         fs::create_dir_all(&fish_dir)?;
         let comp_file = fish_dir.join("ws.fish");
-        fs::write(&comp_file, FISH_COMPLETION_TEMPLATE)?;
+        fs::write(
+            &comp_file,
+            add_plugin_commands(FISH_COMPLETION_TEMPLATE, commands),
+        )?;
         Ok((
             true,
             format!("✔ Installed Fish completions to {}.", comp_file.display()),
