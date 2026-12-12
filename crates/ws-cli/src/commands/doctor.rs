@@ -48,6 +48,21 @@ pub fn execute_doctor(manager: &WorkspaceManager) -> Result<(), String> {
     let default_lan = get_lan_ip(None);
     println!("  Default Resolved LAN IP: {}", default_lan.bold().green());
 
+    let plugins = crate::commands::plugin::doctor_checks();
+    if !plugins.is_empty() {
+        println!();
+        println!("{}", "Plugins".bold().cyan());
+        for (ok, what) in plugins {
+            all_ok &= ok;
+            let badge = if ok {
+                "PASS".bold().green()
+            } else {
+                "FAIL".bold().red()
+            };
+            println!("  {badge}  {what}");
+        }
+    }
+
     println!();
     if all_ok {
         OutputHandler::print_success("All diagnostic checks passed.");

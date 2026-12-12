@@ -37,7 +37,12 @@ use helpers::normalize_cli_args_with;
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let plugins = commands::plugin::installed_commands();
-    let plugin_names: Vec<String> = plugins.iter().map(|(name, _)| name.clone()).collect();
+    // The commands plugins provide; `plugin` itself is built in.
+    let plugin_names: Vec<String> = plugins
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| name != "plugin")
+        .collect();
     let normalized = normalize_cli_args_with(&raw_args, &plugin_names);
 
     let mut full_args = vec![std::env::args().next().unwrap_or_else(|| "ws".to_string())];
@@ -101,6 +106,15 @@ fn main() {
             return;
         }
         _ => {}
+    }
+
+    // Managing plugins needs no project.
+    if let Commands::Plugin(args) = &command {
+        if let Err(e) = commands::plugin::execute_plugin(&args.action) {
+            OutputHandler::print_err(&e);
+            process::exit(1);
+        }
+        return;
     }
 
     // 2. Handle migration without requiring an already-migrated/loadable config.
@@ -491,6 +505,7 @@ fn main() {
                 Ok(())
             }
         },
+        Commands::Plugin(_) => unreachable!("handled before loading a project"),
         Commands::Activity(args) => execute_activity(args.action),
         Commands::Daemon { tick, action: _ } => execute_daemon(Some(tick)),
         Commands::Service { action } => dispatch_service_action(action),

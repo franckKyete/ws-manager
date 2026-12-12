@@ -25,6 +25,8 @@ pub struct ConsentRequest {
     pub optional: Vec<PermissionItem>,
     /// Callees and their permissions, or `None` for one that is not installed.
     pub reachable: Vec<(String, Option<Vec<PermissionItem>>)>,
+    /// Installed plugins that may call this one, and so get its permissions too.
+    pub callers: Vec<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -65,6 +67,7 @@ impl ConsentRequest {
             required: m.permissions.required.iter().map(item).collect(),
             optional: m.permissions.optional.iter().map(item).collect(),
             reachable: vec![],
+            callers: vec![],
         }
     }
 
@@ -113,6 +116,12 @@ impl ConsentRequest {
                 );
             }
         }
+        if !self.callers.is_empty() {
+            s += &format!(
+                "  callable by: {} (they can use these permissions through it)\n",
+                self.callers.join(", ")
+            );
+        }
         for (callee, permissions) in &self.reachable {
             s += &format!("  reachable through this plugin, via '{callee}':\n");
             match permissions {
@@ -132,6 +141,14 @@ pub trait Prompter {
     fn confirm_required(&mut self, req: &ConsentRequest) -> bool;
     fn choose_optional(&mut self, item: &PermissionItem) -> bool;
     fn confirm_extra(&mut self, item: &PermissionItem) -> bool;
+    /// May a plugin push to and pull from this URL with the user's credentials?
+    fn confirm_remote(
+        &mut self,
+        project: &str,
+        repo: &str,
+        url: &str,
+        previous: Option<&str>,
+    ) -> bool;
 }
 
 /// All required permissions or nothing; optional ones individually; Highest-risk ones
@@ -209,6 +226,20 @@ impl<R: BufRead, W: Write> Prompter for TextPrompter<R, W> {
             item.permission
         );
         self.ask(&q) == "yes"
+    }
+
+    fn confirm_remote(
+        &mut self,
+        project: &str,
+        repo: &str,
+        url: &str,
+        previous: Option<&str>,
+    ) -> bool {
+        let was = previous.map_or(String::new(), |p| format!(" (was {p})"));
+        let q = format!(
+            "Allow push and pull of '{repo}' in {project} to {url}{was}, with your credentials? [y/N]"
+        );
+        matches!(self.ask(&q).as_str(), "y" | "yes")
     }
 }
 

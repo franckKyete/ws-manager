@@ -3,14 +3,14 @@
 The dummy plugin. It moves no `ws` feature; it exists to prove the plugin host
 and to be copied when writing a real plugin.
 
-## Install by hand
+## Install
 
 ```sh
 cargo build -p ws-plugin-probe
 sha256sum target/debug/ws-plugin-probe
 ```
 
-Write `~/.config/ws/plugins/probe.json`:
+Save this as `probe.json`, then run `ws plugin install probe.json`:
 
 ```json
 {
@@ -26,4 +26,4 @@ Write `~/.config/ws/plugins/probe.json`:
 }
 ```
 
-The daemon starts it only once its permissions have been granted.
+The running daemon picks it up. See [Plugins](../../docs/plugins.md).

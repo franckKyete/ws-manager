@@ -231,11 +231,51 @@ pub enum Commands {
         action: Option<ServiceAction>,
     },
 
+    /// Listed in help only once a plugin is installed.
+    #[command(hide = true, about = "Manage plugins")]
+    Plugin(PluginArgs),
+
     #[command(about = "Track local activity and sync time reports")]
     Activity(ActivityCommandArgs),
 }
 
 // Subcommand Argument Structs
+
+#[derive(Args, Debug)]
+pub struct PluginArgs {
+    #[command(subcommand)]
+    pub action: PluginAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    #[command(alias = "ls", about = "List installed plugins")]
+    List,
+    #[command(about = "Show one plugin's permissions and state")]
+    Status { id: String },
+    #[command(about = "Install a plugin from its manifest, after asking for consent")]
+    Install { manifest: PathBuf },
+    #[command(about = "Ask again for a plugin's permissions")]
+    Grant { id: String },
+    #[command(about = "Take permissions back from a plugin")]
+    Revoke {
+        id: String,
+        #[arg(required = true, help = "Permissions, such as ws.git.write")]
+        permissions: Vec<String>,
+    },
+    #[command(about = "Take every permission back, keeping the plugin installed")]
+    Disable { id: String },
+    #[command(about = "Remove a plugin")]
+    Uninstall { id: String },
+    #[command(about = "Show the audit log")]
+    Audit {
+        id: Option<String>,
+        #[arg(long, default_value_t = 50, help = "Number of events")]
+        limit: usize,
+    },
+    #[command(about = "Check that installed plugins can run")]
+    Doctor,
+}
 
 #[derive(Args, Debug)]
 pub struct CreateArgs {
