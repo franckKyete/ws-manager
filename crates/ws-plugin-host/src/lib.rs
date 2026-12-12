@@ -4,11 +4,14 @@
 //! the consent state machine and the audit log.
 
 pub mod audit;
+pub mod conn;
 pub mod consent;
 pub mod grants;
 pub mod paths;
 pub mod policy;
 pub mod registry;
+pub mod runtime;
 pub mod sandbox;
+pub mod supervisor;
 
 mod fsutil;

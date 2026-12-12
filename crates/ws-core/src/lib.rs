@@ -14,6 +14,7 @@ pub mod multiplexer;
 pub mod network;
 pub mod notify;
 pub mod output;
+pub mod plugin;
 pub mod registry;
 pub mod rollback;
 pub mod systemd;
