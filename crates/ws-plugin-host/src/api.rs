@@ -18,8 +18,10 @@ use ws_core::{WorkspaceManager, WorkspaceMetadata};
 use ws_plugin_api::session::{SessionClient, SessionRequest, SessionResponse};
 use ws_plugin_api::{ErrorCode, Permission, Request, Response, RpcError, PROTOCOL_VERSION};
 
-use crate::conn::RequestHandler;
+use crate::conn::{Caller, RequestHandler};
 use crate::fsutil::create_private_dirs;
+use crate::gitops::{remote_port, CleanRoom};
+use crate::ops::{argument, command_line, covers, Owned, Sandboxed};
 use crate::paths::PluginDirs;
 use crate::policy::Policy;
 use crate::sandbox::confine;
@@ -173,6 +175,9 @@ pub struct CoreApi {
     pub roots: Roots,
     pub status: Arc<Mutex<Vec<PluginStatus>>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
+    /// The `ws` executable that performs mutations inside the caller's sandbox.
+    pub ws: PathBuf,
+    pub owned: Owned,
 }
 
 impl CoreApi {
@@ -366,8 +371,203 @@ impl CoreApi {
             .collect()
     }
 
-    fn dispatch(&self, plugin: &str, req: &Request) -> Reply {
+    fn sandboxed(&self) -> Sandboxed<'_> {
+        Sandboxed {
+            dirs: &self.dirs,
+            ws: &self.ws,
+        }
+    }
+
+    /// Run a mutation as `ws` inside the caller's sandbox.
+    fn mutate(&self, caller: &Caller, req: &Request, args: &[String]) -> Reply {
+        let root = self.project(req)?;
+        // Only running something in a workspace can be done without writing the project.
+        let write = req.method != "workspace.exec" && req.method != "lifecycle.run";
+        if !covers(caller.policy, &root, write) {
+            let access = if write { "fs.write" } else { "fs.read" };
+            return Err(err(
+                ErrorCode::CapabilityDenied,
+                format!("{} needs {access} on {}", req.method, root.display()),
+            ));
+        }
+        manager(&root)?;
+        let config = config_file(&root).ok_or_else(|| not_found("the project config"))?;
+        self.sandboxed().ws(caller, &config, args)
+    }
+
+    /// `git.push` / `git.pull` of a workspace repository's branch with its `origin`.
+    fn sync_remote(&self, caller: &Caller, req: &Request) -> Reply {
+        let pull = req.method == "git.pull";
+        let (m, meta, dir) = self.workspace(req)?;
+        let root = m.config.project_root.clone();
+        if !covers(caller.policy, &root, pull) {
+            let access = if pull { "fs.write" } else { "fs.read" };
+            return Err(err(
+                ErrorCode::CapabilityDenied,
+                format!("{} needs {access} on the project", req.method),
+            ));
+        }
+        let repo = param(req, "repo")?;
+        let spec = meta
+            .repositories
+            .get(repo)
+            .ok_or_else(|| not_found(format!("repo '{repo}'")))?;
+        let worktree =
+            within(&dir.join(&spec.path), &dir).ok_or_else(|| not_found("its worktree"))?;
+        let wt = worktree.display().to_string();
+        let read = |args: &[&str]| -> Result<String, RpcError> {
+            let mut full = vec!["-C", wt.as_str()];
+            full.extend(args);
+            Ok(self
+                .git(std::slice::from_ref(&root), &full)?
+                .trim()
+                .to_string())
+        };
+        let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
+        argument(&branch, "branch")?;
+        let head = read(&["rev-parse", "--verify", "HEAD"])?;
+        if !head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(err(ErrorCode::Internal, "git: unreadable HEAD"));
+        }
+        let common = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        let objects = within(&Path::new(&common).join("objects"), &root)
+            .ok_or_else(|| not_found("the repository inside the project"))?;
+        let url = read(&["config", "--get", "remote.origin.url"])?;
+        let port = remote_port(&url).ok_or_else(|| {
+            err(
+                ErrorCode::InvalidRequest,
+                "origin is not a network remote (https, http, ssh or git)",
+            )
+        })?;
+        if !caller.granted.contains(&Permission::NetPort(port)) {
+            return Err(err(
+                ErrorCode::CapabilityDenied,
+                format!("{} needs net:port:{port}", req.method),
+            ));
+        }
+
+        let room = CleanRoom::new(&self.dirs.config.join("clean"), &objects, caller.closing)?;
+        let refspec;
+        if !pull {
+            refspec = format!("{head}:refs/heads/{branch}");
+            room.run(&["push", "--quiet", "--", &url, &refspec], caller.closing)?;
+            return Ok(json!({"branch": branch, "head": head}));
+        }
+        // Say what we already have, so only new objects are downloaded.
+        room.run(&["update-ref", "refs/heads/have", &head], caller.closing)?;
+        refspec = format!("+refs/heads/{branch}:refs/heads/incoming");
+        room.run(
+            &["fetch", "--quiet", "--no-tags", "--", &url, &refspec],
+            caller.closing,
+        )?;
+        // The merge runs filters and the like, so it happens inside the sandbox.
+        let from = room.path.display().to_string();
+        let mut policy = caller.policy.clone();
+        policy.read_only.push(room.path.clone());
+        let merging = Caller {
+            id: caller.id,
+            granted: caller.granted,
+            policy: &policy,
+            closing: caller.closing,
+        };
+        for args in [
+            &["fetch", "--quiet", "--no-tags", from.as_str(), "incoming"][..],
+            &["merge", "--quiet", "--ff-only", "FETCH_HEAD"][..],
+        ] {
+            let mut cmd =
+                self.sandboxed()
+                    .command(&merging, Path::new("/usr/bin/git"), &worktree)?;
+            let out = cmd
+                .args(args)
+                .output()
+                .map_err(|e| err(ErrorCode::Internal, format!("git: {e}")))?;
+            if !out.status.success() {
+                let why = String::from_utf8_lossy(&out.stderr);
+                return Err(err(
+                    ErrorCode::Conflict,
+                    why.lines().next().unwrap_or("git pull failed"),
+                ));
+            }
+        }
+        let head = read(&["rev-parse", "--verify", "HEAD"])?;
+        Ok(json!({"branch": branch, "head": head}))
+    }
+
+    /// Start, stop, type into or watch a process.
+    fn control(&self, caller: &Caller, req: &Request) -> Reply {
+        let service = || param(req, "service").map(str::to_string);
+        if req.method == "process.start" && !req.params["command"].is_null() {
+            let (m, meta, dir) = self.workspace(req)?;
+            let name = argument(param(req, "service")?, "service")?;
+            let cwd = match req.params["repo"].as_str() {
+                Some(repo) => {
+                    let spec = meta
+                        .repositories
+                        .get(repo)
+                        .ok_or_else(|| not_found(format!("repo '{repo}'")))?;
+                    within(&dir.join(&spec.path), &dir).ok_or_else(|| not_found("its worktree"))?
+                }
+                None => dir.clone(),
+            };
+            if !covers(caller.policy, &m.config.project_root, false) {
+                return Err(err(
+                    ErrorCode::CapabilityDenied,
+                    "process.start needs fs.read on the project",
+                ));
+            }
+            let command: Vec<String> = serde_json::from_value(req.params["command"].clone())
+                .map_err(|_| err(ErrorCode::InvalidRequest, "'command' must be a list"))?;
+            self.sandboxed()
+                .start(&self.owned, caller, name, &cwd, &command)?;
+            return Ok(json!({}));
+        }
+        if req.method == "process.stop" && self.owned.stop(caller.id, param(req, "service")?) {
+            return Ok(json!({}));
+        }
+        let ask = match req.method.as_str() {
+            "process.start" | "process.restart" => SessionRequest::RestartService {
+                service: service()?,
+            },
+            "process.stop" => SessionRequest::StopService {
+                service: service()?,
+            },
+            "process.input" => SessionRequest::SendInput {
+                service: service()?,
+                data: param(req, "data")?.as_bytes().to_vec(),
+            },
+            "process.attach" => SessionRequest::RegisterViewer {
+                viewer: caller.id.to_string(),
+            },
+            _ => SessionRequest::DetachViewer {
+                viewer: caller.id.to_string(),
+            },
+        };
+        // The session daemon accepts an unknown service silently for some requests.
+        if let SessionRequest::RestartService { service }
+        | SessionRequest::SendInput { service, .. } = &ask
+        {
+            if !self.services(req)?.iter().any(|s| s["name"] == *service) {
+                return Err(not_found(format!("service '{service}'")));
+            }
+        }
+        self.session(req, ask)?;
+        Ok(json!({}))
+    }
+
+    fn dispatch(&self, caller: &Caller, req: &Request) -> Reply {
+        let plugin = caller.id;
+        if let Some(args) = command_line(req) {
+            return self.mutate(caller, req, &args?);
+        }
         match req.method.as_str() {
+            "git.push" | "git.pull" => self.sync_remote(caller, req),
+            "process.start" | "process.stop" | "process.restart" | "process.input"
+            | "process.attach" | "process.detach" => self.control(caller, req),
+            // Registering widens what `${PROJECT_ROOTS}` covers for every plugin.
+            "project.register" | "project.unregister" => Err(err(
+                ErrorCode::Unavailable,
+                "only the user can register projects",
+            )),
             "log.write" => {
                 let line: String = param(req, "message")?
                     .chars()
@@ -484,7 +684,18 @@ impl CoreApi {
                     .find(|p| p["id"] == id)
                     .ok_or_else(|| not_found(format!("plugin '{id}'")))
             }
-            "process.list" => Ok(json!(self.services(req)?)),
+            "process.list" => {
+                // What the plugin started itself is listed even with no session running.
+                let owned = self.owned.list(plugin);
+                match self.services(req) {
+                    Ok(mut services) => {
+                        services.extend(owned);
+                        Ok(json!(services))
+                    }
+                    Err(_) if !owned.is_empty() => Ok(json!(owned)),
+                    Err(e) => Err(e),
+                }
+            }
             "process.get" | "process.state" => {
                 let service = param(req, "service")?;
                 let found = self
@@ -508,11 +719,15 @@ impl CoreApi {
 }
 
 impl RequestHandler for CoreApi {
-    fn handle(&self, plugin: &str, _: &[Permission], req: &Request) -> Response {
-        match self.dispatch(plugin, req) {
+    fn handle(&self, caller: &Caller, req: &Request) -> Response {
+        match self.dispatch(caller, req) {
             Ok(result) => Response::ok(req.id, result),
             Err(e) => Response::err(req.id, e),
         }
+    }
+
+    fn release(&self, plugin: &str) {
+        self.owned.release(plugin);
     }
 }
 

@@ -9,6 +9,7 @@ pub mod git;
 pub mod hub;
 pub mod hub_discovery;
 pub mod lifecycle;
+pub mod lock;
 pub mod models;
 pub mod multiplexer;
 pub mod network;

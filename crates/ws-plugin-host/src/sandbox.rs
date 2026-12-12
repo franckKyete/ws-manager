@@ -391,7 +391,10 @@ fn bind_into(root: &Path, src: &Path) -> io::Result<()> {
         return Ok(()); // missing on this machine: grants nothing
     };
     let dst = root.join(src.strip_prefix("/").unwrap_or(src));
-    if meta.is_dir() {
+    if dst.exists() {
+        // Already there through a parent's bind. Opening it to "create" it would fail on
+        // a file the user may not write, such as `/usr/bin/git`.
+    } else if meta.is_dir() {
         std::fs::create_dir_all(&dst)?;
     } else {
         if let Some(parent) = dst.parent() {
@@ -648,6 +651,15 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("data")).unwrap();
         let policy = Policy::baseline(Path::new("/usr/bin"), &tmp.path().join("data"));
         Fixture { tmp, policy }
+    }
+
+    #[test]
+    fn a_granted_file_inside_a_granted_directory_still_starts() {
+        let mut f = setup();
+        // Root-owned, and already visible through the baseline's `/usr`.
+        f.policy.read_exec.push("/usr/bin/true".into());
+        let out = f.confined("/usr/bin/true", &[]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
     }
 
     #[test]

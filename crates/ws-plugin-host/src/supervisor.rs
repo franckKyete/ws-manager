@@ -74,6 +74,8 @@ impl Restart {
 
 pub struct SupervisorConfig {
     pub dirs: PluginDirs,
+    /// The `ws` executable, which performs mutations inside a plugin's sandbox.
+    pub ws: PathBuf,
     /// Core command names that plugins may not take.
     pub reserved: Vec<String>,
     pub project_roots: Vec<PathBuf>,
@@ -91,6 +93,7 @@ impl SupervisorConfig {
     pub fn new(dirs: PluginDirs) -> Self {
         Self {
             dirs,
+            ws: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/ws")),
             reserved: vec![],
             project_roots: vec![],
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
@@ -461,6 +464,8 @@ impl Supervisor {
             .file_name()
             .ok_or_else(|| refused(&"entry has no file name"))?;
         let verified = verified_copy(&copy_dir, name, &bytes).map_err(|e| failed(&e))?;
+        // What runs on the plugin's behalf gets its grants, not its private binary.
+        let connection_policy = policy.clone();
         policy.read_exec.push(copy_dir);
         let data_dir = self.cfg.dirs.plugin_data(&m.id);
         let staging = self.cfg.dirs.data.join("sandbox").join(&m.id);
@@ -511,6 +516,7 @@ impl Supervisor {
         );
         let events = allowed_events(m, &granted);
         let info = ConnInfo {
+            policy: connection_policy,
             events,
             id: m.id.clone(),
             granted,
@@ -592,6 +598,7 @@ impl Supervisor {
         wait_all(&mut runs, TERM_GRACE);
         for (id, mut run) in runs {
             end(&mut run);
+            self.cfg.handler.release(&id);
             self.announce_gone(&id, &run);
             self.audit(&id, Kind::Stop, "stopped by host");
         }
@@ -655,6 +662,7 @@ impl Supervisor {
                     }
                     let ran_for = now.duration_since(run.started);
                     end(run);
+                    self.cfg.handler.release(&id);
                     if run.announced {
                         let params = json!({"plugin": id});
                         self.cfg.broker.publish("plugin.disconnected", params, None);

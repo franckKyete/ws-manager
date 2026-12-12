@@ -15,6 +15,7 @@ use crate::errors::WSError;
 use crate::git::GitService;
 use crate::hub::HubClient;
 use crate::lifecycle::{self, LifecycleState, StageContext, StageRunOptions};
+use crate::lock::WorkspaceLock;
 use crate::models::{
     AppConfig, HubAutoSaveConfig, RepoConfig, RepoSpec, TmuxConfig, WorkspaceMetadata,
     WorkspacesSelector,
@@ -437,6 +438,7 @@ impl WorkspaceManager {
         no_tmux: bool,
         base_options: &mut BaseBranchOptions<'_>,
     ) -> Result<WorkspaceMetadata, WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, name)?;
         self.validate_creation(name, repo_specs)?;
 
         let mut resolved_bases: HashMap<String, Option<String>> = HashMap::new();
@@ -716,6 +718,7 @@ impl WorkspaceManager {
     }
 
     pub fn remove_workspace(&self, name: &str, quiet: bool) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, name)?;
         self.validate_environment()?;
         let ws_dir = self.get_workspace_dir(name);
 
@@ -927,6 +930,7 @@ impl WorkspaceManager {
         target_branch: Option<&str>,
         no_tmux: bool,
     ) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, name)?;
         self.validate_environment()?;
         let ws_dir = self.get_workspace_dir(name);
 
@@ -2021,6 +2025,7 @@ impl WorkspaceManager {
         base_override: Option<&str>,
         base_options: &mut BaseBranchOptions<'_>,
     ) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, workspace_name)?;
         self.validate_environment()?;
         let (mut meta, ws_dir) = self.get_workspace_info(workspace_name)?;
 
@@ -2159,6 +2164,7 @@ impl WorkspaceManager {
         repo_name: &str,
         delete_branch: bool,
     ) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, workspace_name)?;
         self.validate_environment()?;
         let (mut meta, ws_dir) = self.get_workspace_info(workspace_name)?;
 
@@ -2220,6 +2226,7 @@ impl WorkspaceManager {
     }
 
     pub fn lock_repo(&self, workspace_name: &str, repo_name: &str) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, workspace_name)?;
         let (mut meta, ws_dir) = self.get_workspace_info(workspace_name)?;
         let (r_key, spec, worktree_path) = self.resolve_repo_spec(workspace_name, repo_name)?;
 
@@ -2249,6 +2256,7 @@ impl WorkspaceManager {
     }
 
     pub fn unlock_repo(&self, workspace_name: &str, repo_name: &str) -> Result<(), WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, workspace_name)?;
         let (mut meta, ws_dir) = self.get_workspace_info(workspace_name)?;
         let (r_key, spec, worktree_path) = self.resolve_repo_spec(workspace_name, repo_name)?;
 
@@ -3087,6 +3095,7 @@ impl WorkspaceManager {
         interface: Option<&str>,
         lan_ip: Option<&str>,
     ) -> Result<HashMap<String, serde_json::Value>, WSError> {
+        let _lock = WorkspaceLock::acquire(&self.config.project_root, workspace_name)?;
         // V3: env sync is part of configure.
         let mut results = HashMap::new();
         self.run_configure_stage(

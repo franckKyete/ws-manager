@@ -25,6 +25,7 @@ pub enum SessionRequest {
     RestartService { service: String },
     SendInput { service: String, data: Vec<u8> },
     StopAll,
+    StopService { service: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

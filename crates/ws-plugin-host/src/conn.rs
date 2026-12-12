@@ -19,6 +19,7 @@ use ws_plugin_api::{
 
 use crate::audit::{AuditLog, Event, Kind};
 use crate::events::Broker;
+use crate::policy::Policy;
 
 pub const OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 pub const RPC_TIMEOUT_MS: u64 = 30_000;
@@ -132,16 +133,29 @@ impl Outbox {
     }
 }
 
+/// Who is asking, and what the kernel lets them do.
+pub struct Caller<'a> {
+    pub id: &'a str,
+    pub granted: &'a [Permission],
+    /// The sandbox this plugin runs in: anything started for it runs in the same one.
+    pub policy: &'a Policy,
+    /// Set once the plugin is being stopped; long work must give up.
+    pub closing: &'a AtomicBool,
+}
+
 /// Handles authorized requests. The core API dispatcher plugs in here.
 pub trait RequestHandler: Send + Sync {
-    fn handle(&self, plugin: &str, granted: &[Permission], req: &Request) -> Response;
+    fn handle(&self, caller: &Caller, req: &Request) -> Response;
+
+    /// The plugin has stopped: end whatever was started for it.
+    fn release(&self, _plugin: &str) {}
 }
 
 /// Placeholder handler: every method is unknown until an API is wired in.
 pub struct NoApi;
 
 impl RequestHandler for NoApi {
-    fn handle(&self, _: &str, _: &[Permission], req: &Request) -> Response {
+    fn handle(&self, _: &Caller, req: &Request) -> Response {
         Response::err(
             req.id,
             RpcError::new(
@@ -156,6 +170,7 @@ pub struct ConnInfo {
     pub id: String,
     pub granted: Vec<Permission>,
     pub data_dir: PathBuf,
+    pub policy: Policy,
     /// The events this connection may subscribe to.
     pub events: BTreeSet<String>,
 }
@@ -316,7 +331,15 @@ pub fn serve(
                                 Err(e) => Response::err(req.id, e),
                             })
                         }
-                        Ok(()) => reply(handler.handle(&info.id, &info.granted, &req)),
+                        Ok(()) => {
+                            let caller = Caller {
+                                id: &info.id,
+                                granted: &info.granted,
+                                policy: &info.policy,
+                                closing: &closing,
+                            };
+                            reply(handler.handle(&caller, &req))
+                        }
                         Err(e) => {
                             if e.code == ErrorCode::CapabilityDenied && denials.take(Instant::now())
                             {

@@ -35,6 +35,8 @@ impl HostRuntime {
             roots: Arc::clone(&project_roots),
             status: Arc::clone(&cfg.status),
             log: Arc::clone(&cfg.log),
+            ws: cfg.ws.clone(),
+            owned: Default::default(),
         });
         let watcher = Watcher::new(Arc::clone(&cfg.broker), Arc::clone(&project_roots));
         let watched = [cfg.dirs.manifests(), cfg.dirs.grants_file()];

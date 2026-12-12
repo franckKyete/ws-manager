@@ -1,0 +1,91 @@
+//! Cross-process locks, one per workspace, so that the CLI, the daemon and plugin-driven
+//! `ws` runs never mutate the same workspace at once.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use crate::errors::WSError;
+use crate::output::OutputHandler;
+
+thread_local! {
+    /// `flock` is per open file, so re-locking in the same thread would deadlock.
+    static HELD: RefCell<HashSet<PathBuf>> = RefCell::default();
+}
+
+/// Held until dropped.
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    /// `None` for a nested acquisition: the outer guard owns the lock.
+    held: Option<(PathBuf, File)>,
+}
+
+impl WorkspaceLock {
+    /// Lock `workspace` of the project at `project_root`, waiting for other holders.
+    pub fn acquire(project_root: &Path, workspace: &str) -> Result<Self, WSError> {
+        let name = Path::new(workspace.trim_start_matches('@'))
+            .file_name()
+            .ok_or_else(|| WSError::Validation(format!("Invalid workspace name '{workspace}'")))?;
+        let dir = project_root.join(".ws").join("locks");
+        std::fs::create_dir_all(&dir)?;
+        let mut path = dir.join(name).into_os_string();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        if HELD.with_borrow(|held| held.contains(&path)) {
+            return Ok(Self { held: None });
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        // Something else may have planted a link or a FIFO there: neither follow nor hang.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let file = options.open(&path)?;
+        if file.try_lock().is_err() {
+            OutputHandler::print_info(&format!(
+                "Waiting for another ws process to finish with '{workspace}'..."
+            ));
+            file.lock()?;
+        }
+        HELD.with_borrow_mut(|held| held.insert(path.clone()));
+        Ok(Self {
+            held: Some((path, file)),
+        })
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        if let Some((path, _file)) = self.held.take() {
+            HELD.with_borrow_mut(|held| held.remove(&path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn nesting_is_reentrant_and_other_threads_wait() {
+        let root = tempfile::tempdir().unwrap();
+        let outer = WorkspaceLock::acquire(root.path(), "@feat").unwrap();
+        let inner = WorkspaceLock::acquire(root.path(), "feat").unwrap();
+        drop(inner);
+        let (tx, rx) = mpsc::channel();
+        let path = root.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _other = WorkspaceLock::acquire(&path, "feat").unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(outer);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+    }
+}
