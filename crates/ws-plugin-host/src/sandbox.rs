@@ -7,7 +7,10 @@
 //! not mediate, simply do not exist. Notes for callers:
 //! - The environment is cleared; add what the plugin needs *after* [`confine`].
 //! - The plugin is PID 1 of its namespace: it ignores SIGTERM unless it installs a
-//!   handler (the host's SIGKILL fallback always works) and must reap its own children.
+//!   handler and must reap its own children. The spawned process is a thin waiter that
+//!   forwards signals to it; killing the waiter kills the plugin.
+//! - The waiter dies with the thread that spawned it (`PR_SET_PDEATHSIG`), so spawn from
+//!   a thread that lives as long as the host.
 //! - DNS (UDP) is blocked; with a `net:port` grant only TCP to that port works.
 //! - The `pre_exec` hook allocates after `fork`; this relies on glibc's atfork handling.
 
@@ -17,14 +20,15 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use landlock::{
     Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset,
     RulesetAttr, RulesetCreated, RulesetCreatedAttr, ABI,
 };
 use seccompiler::{
-    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-    SeccompRule,
+    sock_filter, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
+    SeccompFilter, SeccompRule,
 };
 use thiserror::Error;
 
@@ -32,6 +36,17 @@ use crate::policy::Policy;
 
 pub const MIN_LANDLOCK_ABI: u32 = 4;
 const CLOSE_RANGE_CLOEXEC: u32 = 4;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// PID 1 of the plugin, for the waiter's signal handler.
+static PLUGIN_PID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn forward_signal(sig: libc::c_int) {
+    let pid = PLUGIN_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -289,6 +304,15 @@ fn seccomp_programs() -> Result<Vec<BpfProgram>, SandboxError> {
             rule(vec![cond(1, SeccompCmpOp::Eq, 0x541c)?])?,
         ],
     );
+    // The parent-death signal is what ties the plugin's life to the host: keep it armed.
+    deny.insert(
+        libc::SYS_prctl,
+        vec![rule(vec![cond(
+            0,
+            SeccompCmpOp::Eq,
+            libc::PR_SET_PDEATHSIG as u64,
+        )?])?],
+    );
     // No nested namespaces via unshare/clone.
     let ns_flags = [
         0x20000u64,
@@ -326,7 +350,39 @@ fn seccomp_programs() -> Result<Vec<BpfProgram>, SandboxError> {
     )
     .and_then(BpfProgram::try_from)
     .map_err(setup)?;
-    Ok(vec![first, second])
+    let mut programs = vec![first, second];
+    if cfg!(target_arch = "x86_64") {
+        programs.push(deny_x32());
+    }
+    Ok(programs)
+}
+
+/// x32 syscalls share x86_64's audit arch but have their own numbers, so they would slip
+/// past every number-based rule above. Refuse them all.
+fn deny_x32() -> BpfProgram {
+    let ins = |code: u32, jt: u8, jf: u8, k: u32| sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    vec![
+        // seccomp_data.nr is at offset 0.
+        ins(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        ins(
+            libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K,
+            0,
+            1,
+            X32_SYSCALL_BIT,
+        ),
+        ins(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        ),
+        ins(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ]
 }
 
 /// Bind `src` into the new root at the same path (directories recursively).
@@ -417,6 +473,8 @@ fn rlimit(resource: libc::__rlimit_resource_t, value: u64) -> io::Result<()> {
 }
 
 struct Prepared {
+    /// The spawning process: the waiter must not outlive it.
+    host_pid: u32,
     policy: Policy,
     staging: PathBuf,
     seccomp: Vec<BpfProgram>,
@@ -435,6 +493,14 @@ fn enter(p: &Prepared) -> io::Result<()> {
     }
     os(i64::from(unsafe { libc::unshare(flags) }))?;
     write_maps(uid, gid)?;
+    // Set after the credential changes above, which can clear it. A host that is killed
+    // or crashes must take its plugins with it.
+    os(i64::from(unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0)
+    }))?;
+    if unsafe { libc::getppid() } as u32 != p.host_pid {
+        return Err(io::Error::other("sandbox host died during setup"));
+    }
     mount(
         "none",
         Path::new("/"),
@@ -457,6 +523,13 @@ fn enter(p: &Prepared) -> io::Result<()> {
             libc::close(w);
         },
         child => unsafe {
+            // This fork never execs, so it still has the host's signal handlers: replace
+            // them with forwarding, so a graceful SIGTERM reaches the plugin.
+            PLUGIN_PID.store(child, Ordering::SeqCst);
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+                let handler = forward_signal as extern "C" fn(libc::c_int);
+                libc::signal(sig, handler as libc::sighandler_t);
+            }
             // Close every inherited fd except the liveness pipe, notably std's exec-error
             // pipe, so the supervisor's spawn() returns as soon as the plugin has exec'd.
             libc::close(r);
@@ -516,6 +589,7 @@ pub fn confine(cmd: &mut Command, policy: &Policy, staging: &Path) -> Result<(),
     check_support()?;
     landlock_ruleset(policy)?; // dry run: surface configuration errors before forking
     let prepared = Prepared {
+        host_pid: std::process::id(),
         policy: policy.clone(),
         staging: staging.to_path_buf(),
         seccomp: seccomp_programs()?,
@@ -684,6 +758,18 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 
+    #[test]
+    fn the_sandbox_dies_with_the_thread_that_spawned_it() {
+        let f = setup();
+        let mut cmd = f.confined("/bin/sleep", &["30"]);
+        let mut child = std::thread::spawn(move || cmd.spawn().unwrap())
+            .join()
+            .unwrap();
+        let start = Instant::now();
+        child.wait().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
     /// Re-run by the tests below, inside the sandbox.
     #[test]
     fn escape_probe_child() {
@@ -710,6 +796,22 @@ mod tests {
         // A host unix socket (D-Bus, ssh-agent, docker) is not in the plugin's root.
         let err = std::os::unix::net::UnixStream::connect(&sock).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        // The parent-death signal cannot be disarmed, nor the filters bypassed via x32.
+        assert_eq!(
+            (
+                unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0, 0, 0, 0) },
+                errno()
+            ),
+            (-1, Some(libc::EPERM))
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            (
+                unsafe { libc::syscall(i64::from(X32_SYSCALL_BIT) | libc::SYS_getpid) },
+                errno()
+            ),
+            (-1, Some(libc::EPERM))
+        );
         // TIOCSTI and nested namespaces are refused.
         assert_eq!(unsafe { libc::ioctl(0, libc::TIOCSTI, &b'x') }, -1);
         assert_eq!(
@@ -723,7 +825,9 @@ mod tests {
         let mut f = setup();
         let exe = std::env::current_exe().unwrap();
         f.policy.read_exec.push(exe.parent().unwrap().into());
-        let sock_path = f.tmp.path().join("host.sock");
+        // Short (a socket path is limited to 108 bytes) and in no policy path.
+        let sock_dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let sock_path = sock_dir.path().join("host.sock");
         let _host_socket = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         let probe = |confined: bool| {
             let mut cmd = if confined {

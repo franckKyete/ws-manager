@@ -172,6 +172,14 @@ impl GlobalAutoSaveWorker {
 }
 
 pub fn run_daemon_loop(tick_seconds: u64) {
+    run_daemon_loop_with(tick_seconds, None);
+}
+
+/// Like [`run_daemon_loop`], additionally driving an optional plugin runtime.
+pub fn run_daemon_loop_with(
+    tick_seconds: u64,
+    mut plugins: Option<Box<dyn crate::plugin::PluginRuntime>>,
+) {
     let running = Arc::new(AtomicBool::new(true));
     let r_clone = Arc::clone(&running);
 
@@ -189,6 +197,10 @@ pub fn run_daemon_loop(tick_seconds: u64) {
     let _ = auto_save_worker.process_all_projects();
     if let Some(c) = activity_collector.as_mut() {
         c.tick();
+    }
+
+    if let Some(p) = plugins.as_mut() {
+        p.start();
     }
 
     let mut last_auto_save_run = Instant::now();
@@ -216,7 +228,15 @@ pub fn run_daemon_loop(tick_seconds: u64) {
             last_activity_run = Instant::now();
         }
 
+        if let Some(p) = plugins.as_mut() {
+            p.tick();
+        }
+
         std::thread::sleep(Duration::from_secs(1));
+    }
+
+    if let Some(p) = plugins.as_mut() {
+        p.shutdown();
     }
 }
 
