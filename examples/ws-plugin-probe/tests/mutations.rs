@@ -14,6 +14,7 @@ use common::*;
 use serde_json::{json, Value};
 use ws_core::plugin::PluginRuntime;
 use ws_plugin_host::grants::GrantStore;
+use ws_plugin_host::remotes::RemoteStore;
 
 struct Remote(Child);
 
@@ -128,7 +129,13 @@ fn mutations_run_inside_the_sandbox_and_processes_die_with_their_grant() {
     git(&feat, &["commit", "-qm", "work"]);
     let (_remote, port) = serve(&remotes);
     let url = format!("git://127.0.0.1:{port}/app.git");
-    git(&bare, &["config", "remote.origin.url", &url]);
+    RemoteStore::new(&env.dirs)
+        .approve(&env.root, "app", &url)
+        .unwrap();
+    // The repository's own idea of its remote is not believed: a plugin can write it.
+    git(&remotes, &["init", "-q", "--bare", "elsewhere.git"]);
+    let elsewhere = format!("git://127.0.0.1:{port}/elsewhere.git");
+    git(&bare, &["config", "remote.origin.url", &elsewhere]);
     // Hooks a plugin could plant must run nowhere.
     for name in ["pre-push", "post-merge", "post-checkout"] {
         hook(&bare, name, &format!("touch {}", marker.display()));
@@ -172,6 +179,7 @@ fn mutations_run_inside_the_sandbox_and_processes_die_with_their_grant() {
         json!({"calls": [
             {"method": "workspace.create", "params": {"workspace": "sneaky", "repos": ["app"]}},
             {"method": "git.push", "params": repo("feat")},
+            {"method": "git.pull", "params": repo("feat")},
         ]}),
         &[
             "ws.workspaces.read",
@@ -183,7 +191,7 @@ fn mutations_run_inside_the_sandbox_and_processes_die_with_their_grant() {
     env.host.start();
 
     let report = env.report("reader");
-    for method in ["workspace.create", "git.push"] {
+    for method in ["workspace.create", "git.push", "git.pull"] {
         let error = &response(&report, method)["error"];
         assert_eq!(error["code"], "capability_denied", "{method}: {error}");
     }
@@ -221,6 +229,60 @@ fn mutations_run_inside_the_sandbox_and_processes_die_with_their_grant() {
         response(&report, "project.register")["error"]["code"],
         "unavailable"
     );
+
+    let honest = result("git.pull");
+    assert!(honest["head"].is_string());
+
+    let has = |repo: &str, oid: &str| {
+        Command::new("git")
+            .arg("-C")
+            .arg(remotes.join(repo))
+            .args(["cat-file", "-e", oid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!has("elsewhere.git", &rev(&feat, "HEAD")));
+    // Nor can it push what only an `alternates` file lets the repository see.
+    let outside = env.root.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    git(&outside, &["init", "-q"]);
+    fs::write(outside.join("secret"), "private").unwrap();
+    git(&outside, &["add", "."]);
+    git(&outside, &["commit", "-qm", "secret"]);
+    let secret = rev(&outside, "HEAD");
+    workspace(&env.root, "thief");
+    fs::write(
+        bare.join("objects/info/alternates"),
+        format!("{}\n", outside.join(".git/objects").display()),
+    )
+    .unwrap();
+    git(
+        &env.root.join("workspaces/thief/app"),
+        &["reset", "-q", "--soft", &secret],
+    );
+    env.install(
+        "thief",
+        json!({"calls": [{"method": "git.push", "params": repo("thief")}]}),
+        &[
+            "ws.workspaces.read",
+            "ws.git.write",
+            "fs.write:${PROJECT_ROOTS}",
+            &net,
+        ],
+    );
+    let stolen = env.report("thief");
+    assert!(
+        response(&stolen, "git.push").get("error").is_some(),
+        "{stolen}"
+    );
+    // Refused because the sandboxed git cannot see the object, not for lack of a grant.
+    assert_eq!(
+        response(&stolen, "git.push")["error"]["code"],
+        "internal",
+        "{stolen}"
+    );
+    assert!(!has("app.git", &secret), "an outside object was pushed");
 
     result("process.start");
     let listed = result("process.list");

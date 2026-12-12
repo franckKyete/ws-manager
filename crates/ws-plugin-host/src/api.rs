@@ -11,19 +11,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use ws_core::config::{ConfigLoader, DEFAULT_CONFIG_FILENAMES};
 use ws_core::env::EnvEngine;
 use ws_core::lifecycle::LifecycleState;
+use ws_core::lock::WorkspaceLock;
 use ws_core::{WorkspaceManager, WorkspaceMetadata};
 use ws_plugin_api::session::{SessionClient, SessionRequest, SessionResponse};
 use ws_plugin_api::{ErrorCode, Permission, Request, Response, RpcError, PROTOCOL_VERSION};
 
 use crate::conn::{Caller, RequestHandler};
 use crate::fsutil::create_private_dirs;
-use crate::gitops::{remote_port, CleanRoom};
-use crate::ops::{argument, command_line, covers, Owned, Sandboxed};
+use crate::gitops::{remote_port, Mirror};
+use crate::ops::{argument, command_line, covers, run, Owned, Sandboxed};
 use crate::paths::PluginDirs;
 use crate::policy::Policy;
+use crate::remotes::RemoteStore;
 use crate::sandbox::confine;
 use crate::supervisor::PluginStatus;
 
@@ -88,6 +91,10 @@ fn plain_name(name: &str) -> Result<&str, RpcError> {
 fn within(path: &Path, base: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     path.starts_with(base.canonicalize().ok()?).then_some(path)
+}
+
+fn is_oid(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Drop `user:password@` from a URL.
@@ -395,7 +402,7 @@ impl CoreApi {
         self.sandboxed().ws(caller, &config, args)
     }
 
-    /// `git.push` / `git.pull` of a workspace repository's branch with its `origin`.
+    /// `git.push` / `git.pull` of a workspace repository's branch with its approved remote.
     fn sync_remote(&self, caller: &Caller, req: &Request) -> Reply {
         let pull = req.method == "git.pull";
         let (m, meta, dir) = self.workspace(req)?;
@@ -414,6 +421,20 @@ impl CoreApi {
             .ok_or_else(|| not_found(format!("repo '{repo}'")))?;
         let worktree =
             within(&dir.join(&spec.path), &dir).ok_or_else(|| not_found("its worktree"))?;
+        let internal = |e: std::io::Error| err(ErrorCode::Internal, format!("git: {e}"));
+        let url = RemoteStore::new(&self.dirs)
+            .approved(&root, repo)
+            .map_err(internal)?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::CapabilityDenied,
+                    format!(
+                        "no approved remote for '{repo}': approve it with `ws plugin grant {}`",
+                        caller.id
+                    ),
+                )
+            })?;
+
         let wt = worktree.display().to_string();
         let read = |args: &[&str]| -> Result<String, RpcError> {
             let mut full = vec!["-C", wt.as_str()];
@@ -426,17 +447,19 @@ impl CoreApi {
         let branch = read(&["symbolic-ref", "--short", "HEAD"])?;
         argument(&branch, "branch")?;
         let head = read(&["rev-parse", "--verify", "HEAD"])?;
-        if !head.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !is_oid(&head) {
             return Err(err(ErrorCode::Internal, "git: unreadable HEAD"));
         }
-        let common = read(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        let objects = within(&Path::new(&common).join("objects"), &root)
-            .ok_or_else(|| not_found("the repository inside the project"))?;
-        let url = read(&["config", "--get", "remote.origin.url"])?;
-        let port = remote_port(&url).ok_or_else(|| {
+
+        let key = format!("{}\0{repo}\0{url}", root.display());
+        let name = hex::encode(Sha256::digest(key.as_bytes()));
+        let mirror = Mirror::open(self.dirs.config.join("remotes").join(name), caller.closing)?;
+        // The user's own `insteadOf` rules may rewrite the URL: check where it really goes.
+        let actual = mirror.run(&["ls-remote", "--get-url", "--", &url], caller.closing)?;
+        let port = remote_port(actual.trim()).ok_or_else(|| {
             err(
                 ErrorCode::InvalidRequest,
-                "origin is not a network remote (https, http, ssh or git)",
+                "the remote is not a network URL (https, http, ssh or git)",
             )
         })?;
         if !caller.granted.contains(&Permission::NetPort(port)) {
@@ -446,51 +469,118 @@ impl CoreApi {
             ));
         }
 
-        let room = CleanRoom::new(&self.dirs.config.join("clean"), &objects, caller.closing)?;
-        let refspec;
-        if !pull {
-            refspec = format!("{head}:refs/heads/{branch}");
-            room.run(&["push", "--quiet", "--", &url, &refspec], caller.closing)?;
+        let _lock = WorkspaceLock::acquire(&root, param(req, "workspace")?)
+            .map_err(|e| err(ErrorCode::Conflict, e.to_string()))?;
+        if pull {
+            let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+            mirror.run(&["fetch", "--quiet", "--", &url, &refspec], caller.closing)?;
+            self.merge(caller, &worktree, &mirror, &branch)?;
+            let head = read(&["rev-parse", "--verify", "HEAD"])?;
             return Ok(json!({"branch": branch, "head": head}));
         }
-        // Say what we already have, so only new objects are downloaded.
-        room.run(&["update-ref", "refs/heads/have", &head], caller.closing)?;
-        refspec = format!("+refs/heads/{branch}:refs/heads/incoming");
-        room.run(
-            &["fetch", "--quiet", "--no-tags", "--", &url, &refspec],
+
+        let refspec = "+refs/heads/*:refs/remotes/origin/*";
+        mirror.run(
+            &["fetch", "--quiet", "--prune", "--", &url, refspec],
             caller.closing,
         )?;
-        // The merge runs filters and the like, so it happens inside the sandbox.
-        let from = room.path.display().to_string();
+        let tips = mirror.run(
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/remotes/origin",
+            ],
+            caller.closing,
+        )?;
+        if !tips.lines().any(|tip| tip == head) {
+            self.send_objects(caller, &root, &worktree, &mirror, &branch, &tips)?;
+        }
+        let refspec = format!("{head}:refs/heads/{branch}");
+        mirror.run(&["push", "--quiet", "--", &url, &refspec], caller.closing)?;
+        Ok(json!({"branch": branch, "head": head}))
+    }
+
+    /// Copy the branch's new objects into the mirror, as a bundle written by sandboxed git.
+    fn send_objects(
+        &self,
+        caller: &Caller,
+        root: &Path,
+        worktree: &Path,
+        mirror: &Mirror,
+        branch: &str,
+        tips: &str,
+    ) -> Result<(), RpcError> {
+        // Leave out what the remote already has, as far as this repository knows it.
+        let wt = worktree.display().to_string();
+        let mut known = vec!["-C", &wt, "rev-list", "--no-walk", "--ignore-missing"];
+        let fixed = known.len();
+        known.extend(tips.lines().filter(|t| is_oid(t)).take(200));
+        let have = match known.len() == fixed {
+            true => String::new(),
+            false => self.git(&[root.to_path_buf()], &known)?,
+        };
+        let exclude: Vec<String> = have.lines().map(|oid| format!("^{oid}")).collect();
+
+        let bundle = mirror.path.join(format!("incoming-{}.bundle", caller.id));
+        let file = std::fs::File::create(&bundle)
+            .map_err(|e| err(ErrorCode::Internal, format!("git: {e}")))?;
+        let mut cmd = self
+            .sandboxed()
+            .command(caller, Path::new("/usr/bin/git"), worktree)?;
+        cmd.args(["bundle", "create", "--quiet", "-"])
+            .arg(format!("refs/heads/{branch}"))
+            .args(&exclude)
+            .stdout(file);
+        let (status, _, errors) = run(&mut cmd, caller.closing)?;
+        let result = if status == 0 {
+            let path = bundle.display().to_string();
+            mirror
+                .run(&["bundle", "unbundle", &path], caller.closing)
+                .map(drop)
+        } else if errors.contains("empty bundle") {
+            Ok(()) // the remote has it all, under another branch
+        } else {
+            let why = errors.lines().next().unwrap_or("cannot pack the branch");
+            Err(err(ErrorCode::Internal, why))
+        };
+        let _ = std::fs::remove_file(&bundle);
+        result
+    }
+
+    /// Fast-forward the worktree from the mirror, inside the sandbox: merging runs the
+    /// repository's filters.
+    fn merge(
+        &self,
+        caller: &Caller,
+        worktree: &Path,
+        mirror: &Mirror,
+        branch: &str,
+    ) -> Result<(), RpcError> {
         let mut policy = caller.policy.clone();
-        policy.read_only.push(room.path.clone());
+        policy.read_only.push(mirror.path.clone());
         let merging = Caller {
             id: caller.id,
             granted: caller.granted,
             policy: &policy,
             closing: caller.closing,
         };
+        let from = mirror.path.display().to_string();
+        let tracking = format!("refs/remotes/origin/{branch}");
         for args in [
-            &["fetch", "--quiet", "--no-tags", from.as_str(), "incoming"][..],
+            &["fetch", "--quiet", "--no-tags", &from, &tracking][..],
             &["merge", "--quiet", "--ff-only", "FETCH_HEAD"][..],
         ] {
             let mut cmd =
                 self.sandboxed()
-                    .command(&merging, Path::new("/usr/bin/git"), &worktree)?;
-            let out = cmd
-                .args(args)
-                .output()
-                .map_err(|e| err(ErrorCode::Internal, format!("git: {e}")))?;
-            if !out.status.success() {
-                let why = String::from_utf8_lossy(&out.stderr);
-                return Err(err(
-                    ErrorCode::Conflict,
-                    why.lines().next().unwrap_or("git pull failed"),
-                ));
+                    .command(&merging, Path::new("/usr/bin/git"), worktree)?;
+            cmd.args(args);
+            let (status, _, errors) = run(&mut cmd, caller.closing)?;
+            if status != 0 {
+                let why = errors.lines().next().unwrap_or("git pull failed");
+                return Err(err(ErrorCode::Conflict, why));
             }
         }
-        let head = read(&["rev-parse", "--verify", "HEAD"])?;
-        Ok(json!({"branch": branch, "head": head}))
+        Ok(())
     }
 
     /// Start, stop, type into or watch a process.

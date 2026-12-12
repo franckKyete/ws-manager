@@ -1,17 +1,17 @@
 //! `git.push` and `git.pull` need the user's credentials, which a plugin must never reach.
-//! Network git therefore runs with the user's rights, but from a throwaway repository that
-//! no plugin can write: only the objects of the real one are borrowed, so its config,
-//! hooks and filters are never consulted. Everything that touches the real repository
-//! stays in the plugin's sandbox.
+//! Network git therefore runs with the user's rights, but only in a mirror that no plugin
+//! can write, against a remote the user approved. Nothing from the project is read by it
+//! except pack data that the plugin's own sandbox produced; everything that touches the
+//! real repository stays in that sandbox.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use ws_plugin_api::{ErrorCode, RpcError};
 
 use crate::fsutil::create_private_dirs;
-use crate::ops::{capture, wait};
+use crate::ops::run;
 
 fn err(message: impl Into<String>) -> RpcError {
     RpcError::new(ErrorCode::Internal, message)
@@ -20,7 +20,9 @@ fn err(message: impl Into<String>) -> RpcError {
 /// The TCP port a remote URL connects to. Only network transports are accepted: a local
 /// path or a `transport::` helper would reach outside what the grants describe.
 pub fn remote_port(url: &str) -> Option<u16> {
-    if url.starts_with('-') || url.chars().any(|c| c.is_control() || c == ' ') {
+    // git and curl decode or cut these differently from us, so the port could differ.
+    let odd = |c: char| c.is_control() || " %#?\\".contains(c);
+    if url.starts_with('-') || url.chars().any(odd) {
         return None;
     }
     if let Some((scheme, rest)) = url.split_once("://") {
@@ -48,72 +50,39 @@ pub fn remote_port(url: &str) -> Option<u16> {
     // scp form: [user@]host:path
     let (authority, path) = url.split_once(':')?;
     let host = authority.rsplit('@').next()?;
-    (!authority.contains('/')
-        && !host.is_empty()
-        && !host.starts_with('-')
-        && !path.starts_with(':'))
-    .then_some(22)
+    let plain = !authority.contains(['/', '[', ']']) && !path.starts_with(':');
+    (plain && !host.is_empty() && !host.starts_with('-')).then_some(22)
 }
 
-/// A bare repository that only the host can write, borrowing another's objects.
-pub struct CleanRoom {
+/// A bare repository of one approved remote, which only the host writes.
+pub struct Mirror {
     pub path: PathBuf,
 }
 
-impl Drop for CleanRoom {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-impl CleanRoom {
-    pub fn new(parent: &Path, objects: &Path, closing: &AtomicBool) -> Result<Self, RpcError> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        create_private_dirs(parent).map_err(|e| err(format!("git: {e}")))?;
-        let room = Self {
-            path: parent.join(format!(
-                "{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::SeqCst)
-            )),
-        };
-        let _ = std::fs::remove_dir_all(&room.path);
-        let path = room.path.display().to_string();
-        room.run(
-            &["init", "--quiet", "--bare", "--template=", &path],
-            closing,
-        )?;
-        let info = room.path.join("objects/info");
-        std::fs::create_dir_all(&info)
-            .and_then(|_| {
-                std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))
-            })
-            .map_err(|e| err(format!("git: {e}")))?;
-        Ok(room)
+impl Mirror {
+    pub fn open(path: PathBuf, closing: &AtomicBool) -> Result<Self, RpcError> {
+        let mirror = Self { path };
+        if !mirror.path.join("HEAD").is_file() {
+            create_private_dirs(&mirror.path).map_err(|e| err(format!("git: {e}")))?;
+            mirror.run(&["init", "--quiet", "--bare", "--template=", "."], closing)?;
+        }
+        Ok(mirror)
     }
 
-    /// Run git in the room with the user's own configuration and credentials.
+    /// Run git in the mirror with the user's own configuration and credentials.
     pub fn run(&self, args: &[&str], closing: &AtomicBool) -> Result<String, RpcError> {
         let mut cmd = Command::new("git");
         cmd.args(["-c", "core.hooksPath=/dev/null"])
+            // A redirect could leave the port the user granted.
+            .args(["-c", "http.followRedirects=false"])
             .args(["-c", "protocol.ext.allow=never"])
-            .args(["-c", "protocol.file.allow=never"]);
-        if args.first() != Some(&"init") {
-            cmd.arg("--git-dir").arg(&self.path);
-        }
-        cmd.args(args)
+            .args(args)
+            .current_dir(&self.path)
+            .env("GIT_DIR", &self.path)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| err(format!("git: {e}")))?;
-        let stdout = child.stdout.take().map(capture);
-        let stderr = child.stderr.take().map(capture);
-        let status = wait(&mut child, closing)?;
-        let join = |t: Option<std::thread::JoinHandle<String>>| {
-            t.and_then(|t| t.join().ok()).unwrap_or_default()
-        };
-        let (out, errors) = (join(stdout), join(stderr));
+            .stdout(Stdio::piped());
+        let (status, out, errors) = run(&mut cmd, closing)?;
         if status != 0 {
             // git's messages can quote the URL, credentials included.
             let first = errors
@@ -157,6 +126,11 @@ mod tests {
             "ssh://-oProxyCommand=id/r",
             "git@-oProxyCommand=id:r",
             "https://host:0/r",
+            "git://127.0.0.1%3A29613/r",
+            "http://127.0.0.1:29501#@x/r",
+            "http://127.0.0.1:29501?@x/r",
+            "ssh://host%3A2222/r",
+            "[host:2222]:r",
             "https://",
         ] {
             assert_eq!(remote_port(url), None, "{url}");

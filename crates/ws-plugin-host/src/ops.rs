@@ -285,7 +285,8 @@ impl Sandboxed<'_> {
             .env("GIT_CONFIG_KEY_0", "core.hooksPath")
             .env("GIT_CONFIG_VALUE_0", "/dev/null")
             .current_dir(cwd)
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
         Ok(cmd)
     }
 
@@ -295,22 +296,12 @@ impl Sandboxed<'_> {
         let root = config.parent().unwrap_or(Path::new("/"));
         let ws = self.ws.canonicalize().map_err(|e| fail(&e))?;
         let mut cmd = self.command(caller, &ws, root)?;
-        cmd.arg("--config")
-            .arg(config)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| fail(&e))?;
-        let stdout = child.stdout.take().map(capture);
-        let stderr = child.stderr.take().map(capture);
-        let status = wait(&mut child, caller.closing)?;
-        let join = |t: Option<std::thread::JoinHandle<String>>| {
-            t.and_then(|t| t.join().ok()).unwrap_or_default()
-        };
+        cmd.arg("--config").arg(config).args(args);
+        let (status, stdout, stderr) = run(&mut cmd, caller.closing)?;
         Ok(json!({
             "exit_code": status,
-            "stdout": join(stdout),
-            "stderr": join(stderr),
+            "stdout": stdout,
+            "stderr": stderr,
         }))
     }
 
@@ -364,8 +355,27 @@ impl Sandboxed<'_> {
     }
 }
 
+/// Run to completion, with bounded output, a deadline and cancellation. A `stdout` the
+/// caller redirected to a file is left alone.
+pub(crate) fn run(
+    cmd: &mut Command,
+    closing: &AtomicBool,
+) -> Result<(i32, String, String), RpcError> {
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| err(ErrorCode::Internal, format!("spawn: {e}")))?;
+    let stdout = child.stdout.take().map(capture);
+    let stderr = child.stderr.take().map(capture);
+    let status = wait(&mut child, closing)?;
+    let join = |t: Option<std::thread::JoinHandle<String>>| {
+        t.and_then(|t| t.join().ok()).unwrap_or_default()
+    };
+    Ok((status, join(stdout), join(stderr)))
+}
+
 /// Keep the first part of a stream and drain the rest, so the writer never blocks.
-pub(crate) fn capture(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+fn capture(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let _ = (&mut stream).take(MAX_OUTPUT).read_to_end(&mut kept);
@@ -374,7 +384,7 @@ pub(crate) fn capture(mut stream: impl Read + Send + 'static) -> std::thread::Jo
     })
 }
 
-pub(crate) fn wait(child: &mut Child, cancelled: &AtomicBool) -> Result<i32, RpcError> {
+fn wait(child: &mut Child, cancelled: &AtomicBool) -> Result<i32, RpcError> {
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     loop {
         match child.try_wait() {

@@ -14,6 +14,7 @@ pub mod ops;
 pub mod paths;
 pub mod policy;
 pub mod registry;
+pub mod remotes;
 pub mod runtime;
 pub mod sandbox;
 pub mod supervisor;

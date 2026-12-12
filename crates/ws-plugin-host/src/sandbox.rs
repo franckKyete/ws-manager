@@ -16,14 +16,18 @@
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
+use std::fs::File;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use landlock::{
-    Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, PathFd, Ruleset,
+    Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath, Ruleset,
     RulesetAttr, RulesetCreated, RulesetCreatedAttr, ABI,
 };
 use seccompiler::{
@@ -198,9 +202,14 @@ fn landlock_ruleset(policy: &Policy) -> Result<RulesetCreated, SandboxError> {
     for (paths, access) in sets {
         for path in paths {
             // Paths that do not exist on this machine (e.g. /lib64) simply grant nothing.
-            if let Ok(fd) = PathFd::new(path) {
+            let fd = match pin(policy, path) {
+                Ok(fd) => Some(fd),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(setup(format!("{}: {e}", path.display()))),
+            };
+            if let Some(fd) = fd {
                 // Directory-only rights are invalid on a file rule under HardRequirement.
-                let access = if path.is_dir() {
+                let access = if fd.metadata().map_err(setup)?.is_dir() {
                     access
                 } else {
                     access
@@ -385,11 +394,58 @@ fn deny_x32() -> BpfProgram {
     ]
 }
 
-/// Bind `src` into the new root at the same path (directories recursively).
-fn bind_into(root: &Path, src: &Path) -> io::Result<()> {
-    let Ok(meta) = std::fs::metadata(src) else {
-        return Ok(()); // missing on this machine: grants nothing
+/// Open `path` for binding or for a Landlock rule. A plugin can plant symlinks below
+/// anything it may write, and a policy outlives the moment it was checked: below a writable
+/// grant, no component may be a symlink.
+fn pin(policy: &Policy, path: &Path) -> io::Result<File> {
+    let flags = libc::O_PATH | libc::O_CLOEXEC;
+    let open = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(p)
     };
+    let writable = policy
+        .read_write
+        .iter()
+        .filter(|w| *w != Path::new("/tmp") && *w != path && path.starts_with(w))
+        .min_by_key(|w| w.components().count());
+    let Some(base) = writable else {
+        return open(path);
+    };
+    let rest = path.strip_prefix(base).map_err(io::Error::other)?;
+    let rest = CString::new(rest.as_os_str().as_bytes())?;
+    let base = open(base)?;
+    // SAFETY: `open_how` is plain data for which zero is a valid value.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = flags as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH;
+    // SAFETY: a valid directory fd, a NUL-terminated path and a correctly sized struct.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            base.as_raw_fd(),
+            rest.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned this descriptor to us.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+/// Bind `src` into the new root at the same path (directories recursively).
+fn bind_into(policy: &Policy, root: &Path, src: &Path) -> io::Result<()> {
+    let pinned = match pin(policy, src) {
+        Ok(file) => file,
+        // Missing on this machine: grants nothing.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let meta = pinned.metadata()?;
     let dst = root.join(src.strip_prefix("/").unwrap_or(src));
     if dst.exists() {
         // Already there through a parent's bind. Opening it to "create" it would fail on
@@ -406,8 +462,9 @@ fn bind_into(root: &Path, src: &Path) -> io::Result<()> {
             .truncate(false)
             .open(&dst)?;
     }
+    // By descriptor, so that nothing can be swapped in between the check and the mount.
     mount(
-        &src.display().to_string(),
+        &format!("/proc/self/fd/{}", pinned.as_raw_fd()),
         &dst,
         "",
         libc::MS_BIND | libc::MS_REC,
@@ -436,7 +493,7 @@ fn pivot_into_minimal_root(policy: &Policy, staging: &Path) -> io::Result<()> {
         .collect();
     paths.sort_by_key(|p| p.components().count()); // parents before children
     for path in paths {
-        bind_into(&root, path)?;
+        bind_into(policy, &root, path)?;
     }
     for (dir, fstype, flags, data) in [
         (
@@ -651,6 +708,22 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("data")).unwrap();
         let policy = Policy::baseline(Path::new("/usr/bin"), &tmp.path().join("data"));
         Fixture { tmp, policy }
+    }
+
+    #[test]
+    fn a_symlink_planted_below_a_writable_grant_stops_the_launch() {
+        let mut f = setup();
+        let docs = f.data().join("sub/docs");
+        let outside = f.tmp.path().join("outside");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        f.policy.read_only.push(docs.clone());
+        assert!(f.run("true").status.success());
+        // What a plugin with that writable grant can do between two launches.
+        std::fs::remove_dir(&docs).unwrap();
+        std::os::unix::fs::symlink(&outside, &docs).unwrap();
+        let mut cmd = Command::new("/usr/bin/true");
+        assert!(confine(&mut cmd, &f.policy, &f.staging()).is_err());
     }
 
     #[test]
