@@ -825,7 +825,9 @@ mod tests {
         let mut f = setup();
         let exe = std::env::current_exe().unwrap();
         f.policy.read_exec.push(exe.parent().unwrap().into());
-        let sock_path = f.tmp.path().join("host.sock");
+        // Short (a socket path is limited to 108 bytes) and in no policy path.
+        let sock_dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let sock_path = sock_dir.path().join("host.sock");
         let _host_socket = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         let probe = |confined: bool| {
             let mut cmd = if confined {
