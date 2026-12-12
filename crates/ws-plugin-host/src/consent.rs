@@ -27,6 +27,11 @@ pub struct ConsentRequest {
     pub reachable: Vec<(String, Option<Vec<PermissionItem>>)>,
     /// Installed plugins that may call this one, and so get its permissions too.
     pub callers: Vec<String>,
+    pub autostart: bool,
+    pub commands: Vec<String>,
+    pub rpc_methods: Vec<String>,
+    /// The version this one replaces.
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -46,6 +51,18 @@ pub fn risk_label(r: Risk) -> &'static str {
         Risk::High => "HIGH",
         Risk::Highest => "HIGHEST",
     }
+}
+
+/// Text from a manifest or a project, safe to show: anything that is not plain ASCII is
+/// spelled out, so it can neither reorder the line nor pass for something else.
+pub(crate) fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ' ' | '\n' => c.to_string(),
+            c if c.is_ascii_graphic() => c.to_string(),
+            c => c.escape_unicode().to_string(),
+        })
+        .collect()
 }
 
 fn item(p: &Permission) -> PermissionItem {
@@ -68,6 +85,10 @@ impl ConsentRequest {
             optional: m.permissions.optional.iter().map(item).collect(),
             reachable: vec![],
             callers: vec![],
+            autostart: m.autostart,
+            commands: m.commands.iter().map(|c| c.name.clone()).collect(),
+            rpc_methods: m.rpc_methods.clone(),
+            replaces: None,
         }
     }
 
@@ -107,6 +128,26 @@ impl ConsentRequest {
             "Plugin '{}' ({} {})\n  binary: {}\n  sha256: {}\n",
             self.id, self.name, self.version, self.entry, self.entry_sha256
         );
+        if let Some(old) = &self.replaces {
+            s += &format!("  REPLACES the installed version {old} and takes over its data\n");
+        }
+        let folder = std::path::Path::new(&self.entry).parent();
+        s += &format!(
+            "  it can read and run everything in: {}\n",
+            folder.map_or_else(|| "/".to_string(), |f| f.display().to_string())
+        );
+        if self.autostart {
+            s += "  runs in the background whenever the daemon runs\n";
+        }
+        if !self.commands.is_empty() {
+            s += &format!("  adds commands: {}\n", self.commands.join(", "));
+        }
+        if !self.rpc_methods.is_empty() {
+            s += &format!(
+                "  other plugins can call: {}\n",
+                self.rpc_methods.join(", ")
+            );
+        }
         for (title, items) in [("required", &self.required), ("optional", &self.optional)] {
             for it in items {
                 s += &format!(
@@ -133,7 +174,7 @@ impl ConsentRequest {
                 None => s += "    unknown: it is not installed yet\n",
             }
         }
-        s
+        printable(&s)
     }
 }
 
@@ -214,7 +255,7 @@ impl<R: BufRead, W: Write> Prompter for TextPrompter<R, W> {
     fn choose_optional(&mut self, item: &PermissionItem) -> bool {
         let q = format!(
             "Also grant optional '{}' (risk: {})? [y/N]",
-            item.permission,
+            printable(&item.permission.to_string()),
             risk_label(item.risk)
         );
         matches!(self.ask(&q).as_str(), "y" | "yes")
@@ -223,7 +264,7 @@ impl<R: BufRead, W: Write> Prompter for TextPrompter<R, W> {
     fn confirm_extra(&mut self, item: &PermissionItem) -> bool {
         let q = format!(
             "'{}' is equivalent to broad access. Type 'yes' to confirm:",
-            item.permission
+            printable(&item.permission.to_string())
         );
         self.ask(&q) == "yes"
     }
@@ -235,10 +276,13 @@ impl<R: BufRead, W: Write> Prompter for TextPrompter<R, W> {
         url: &str,
         previous: Option<&str>,
     ) -> bool {
-        let was = previous.map_or(String::new(), |p| format!(" (was {p})"));
+        let was = previous.map_or(String::new(), |p| format!("  was:        {p}\n"));
+        // One labelled line each, the URL last: nothing can follow it and disguise it.
         let q = format!(
-            "Allow push and pull of '{repo}' in {project} to {url}{was}, with your credentials? [y/N]"
+            "\nLet this plugin push and pull with your credentials?\n  repository: {repo}\n  \
+             project:    {project}\n{was}  url:        {url}\n"
         );
+        let q = printable(&q) + "Allow? [y/N]";
         matches!(self.ask(&q).as_str(), "y" | "yes")
     }
 }

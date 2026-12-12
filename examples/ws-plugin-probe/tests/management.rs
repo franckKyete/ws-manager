@@ -6,7 +6,8 @@
 //!   3 kernel blocks ssh, bashrc, grants .... e2e.rs
 //!   4, 5 revoking restarts or disables ..... ws-plugin-host/tests/supervisor.rs
 //!   6 changed hash and permissions ......... ws-plugin-host grants tests
-//!   7 no sandbox, no start ................. here
+//!   7 no sandbox, no start ................. here (a grant it cannot honour) and
+//!     ws-plugin-host sandbox tests (kernel support)
 //!   8 plugin.call .......................... commands.rs
 //!   9 command passes stdio ................. commands.rs
 //!  10 started service dies on revoke ....... mutations.rs
@@ -113,17 +114,23 @@ fn plugins_are_installed_with_consent_managed_and_removed_without_a_trace() {
     for expected in [
         "ws.git.write (risk: HIGH)",
         "fs.write:${PROJECT_ROOTS} (risk: HIGHEST)",
-        "Allow push and pull of 'app'",
+        "  repository: app",
         url,
     ] {
         assert!(shown.contains(expected), "{expected}: {shown}");
     }
-    let approved = RemoteStore::new(&dirs).approved(&env.root, "app").unwrap();
+    let approved = RemoteStore::new(&dirs)
+        .approved("probe", &env.root, "app")
+        .unwrap();
     assert_eq!(approved.as_deref(), Some(url));
 
     assert!(ok(&home, &root, &["plugin", "list"]).contains("probe 0.1.0  [granted]"));
     let status = ok(&home, &root, &["plugin", "status", "probe"]);
     assert!(status.contains("(matches)"), "{status}");
+    assert!(
+        status.contains(url),
+        "approved remotes are listed: {status}"
+    );
     assert!(ok(&home, &root, &["--help"]).contains("Manage plugins"));
     assert!(ok(&home, &root, &["plugin", "doctor"]).contains("PASS  probe: ready"));
     let report = ok(&home, &root, &["doctor"]);
@@ -140,10 +147,48 @@ fn plugins_are_installed_with_consent_managed_and_removed_without_a_trace() {
     for kind in ["Install", "Grant", "Revoke"] {
         assert!(audit.contains(kind), "{kind}: {audit}");
     }
-    // Granting again enables it; the remote is already approved, so is not asked again.
-    let mut again = prompter("y\nn\n");
+    // Disabling forgot the remote too, so granting again asks for it again.
+    assert!(RemoteStore::new(&dirs).list("probe").unwrap().is_empty());
+    let mut again = prompter("y\nn\nn\n");
     manager.grant("probe", Some(&mut again)).unwrap();
-    assert!(!String::from_utf8(again.out).unwrap().contains("Allow push"));
+    assert!(String::from_utf8(again.out).unwrap().contains(url));
+    assert!(RemoteStore::new(&dirs).list("probe").unwrap().is_empty());
+
+    // Declining an update leaves the installed one as it was. A look-alike name and a
+    // token in the URL are never shown raw.
+    let installed = fs::read_to_string(dirs.manifest_file("probe")).unwrap();
+    let mut update = manifest.clone();
+    update["version"] = json!("9\u{202e}9");
+    update["autostart"] = json!(true);
+    fs::write(&file, update.to_string()).unwrap();
+    let mut declined = prompter("n\n");
+    assert!(manager.install(&file, Some(&mut declined)).is_err());
+    let shown = String::from_utf8(declined.out).unwrap();
+    for expected in [
+        "REPLACES",
+        "runs in the background",
+        "adds commands: probe-cli",
+        "\\u{202e}",
+    ] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+    assert_eq!(
+        fs::read_to_string(dirs.manifest_file("probe")).unwrap(),
+        installed
+    );
+    fs::write(&file, manifest.to_string()).unwrap();
+    git(
+        &env.root.join(".bare/app.git"),
+        &[
+            "config",
+            "remote.origin.url",
+            "https://me:s3cret@example.com/r",
+        ],
+    );
+    let mut secret = prompter("y\ny\nyes\n");
+    let message = manager.grant("probe", Some(&mut secret)).unwrap();
+    assert!(message.contains("password or token"), "{message}");
+    assert!(!String::from_utf8(secret.out).unwrap().contains("s3cret"));
 
     // A grant the sandbox cannot honour keeps the plugin from starting at all.
     let mut broken = manifest.clone();

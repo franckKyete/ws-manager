@@ -22,7 +22,8 @@ fn err(message: impl Into<String>) -> RpcError {
 /// path or a `transport::` helper would reach outside what the grants describe.
 pub fn remote_port(url: &str) -> Option<u16> {
     // git and curl decode or cut these differently from us, so the port could differ.
-    let odd = |c: char| c.is_control() || " %#?\\".contains(c);
+    // Non-ASCII would let a look-alike host pass for another on the approval prompt.
+    let odd = |c: char| !c.is_ascii_graphic() || "%#?\\".contains(c);
     if url.starts_with('-') || url.chars().any(odd) {
         return None;
     }
@@ -159,6 +160,8 @@ mod tests {
             "ssh://-oProxyCommand=id/r",
             "git@-oProxyCommand=id:r",
             "https://host:0/r",
+            "git@g\u{456}thub.com:o/r",
+            "https://host/\u{202e}r",
             "git://127.0.0.1%3A29613/r",
             "http://127.0.0.1:29501#@x/r",
             "http://127.0.0.1:29501?@x/r",

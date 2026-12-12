@@ -18,10 +18,13 @@ Read this before installing anything.
   reason.
 - `ws.process.input` types into your services' terminals, which is as good as a
   shell.
-- `ws.git.write` uses your git credentials, but only against remotes you
-  approved, and the plugin never sees them.
+- `ws.git.write` together with a `net:port:<n>` grant uses your git credentials,
+  only against remotes you approved for that plugin. The plugin never sees them.
 - `ws.plugin.call:<id>` gives a plugin everything `<id>` offers through its
-  methods. The consent prompt lists it.
+  methods, and through whatever `<id>` calls. The consent prompt lists what is
+  installed at that moment. A plugin installed or updated later can widen what
+  an earlier caller reaches without asking the caller's consent again; the
+  prompt for the later one names its callers.
 - Other programs running as your user can edit the grant store directly. That is
   out of scope.
 
@@ -39,14 +42,23 @@ Read this before installing anything.
 | `ws plugin audit [<id>] [--limit N]`    | What plugins did and were refused              |
 | `ws plugin doctor`                      | Why a plugin would not start                   |
 
-`ws plugin` is listed in `ws --help` once a plugin is installed. Consent is only
-given at a terminal.
+`ws plugin` always works, but is only listed in `ws --help` once a plugin is
+installed. Consent is only given at a terminal.
 
 Required permissions are accepted together or not at all, optional ones one by
 one, and highest-risk ones need you to type `yes`. When a plugin is updated and
-asks for nothing new, the grant carries over; asking for more stops it until you
-consent again. Run `ws plugin grant <id>` after adding a project or repository
-that the plugin should push to.
+asks for no new permission, the grant carries over, even if it adds commands,
+methods or `autostart`; asking for more stops it until you consent again.
+`ws plugin install` shows all of these.
+
+With `ws.git.write`, consent also asks, per repository, whether the plugin may
+push to and pull from its `origin`. URLs holding a password or token are never
+approved. `ws plugin status` lists what you approved; disabling, uninstalling or
+revoking `ws.git.write` forgets it. Run `ws plugin grant <id>` after adding a
+project or repository.
+
+`ws plugin doctor` checks kernel support, manifests, binaries and grants. It
+does not explain a plugin that starts and then fails; see the audit log.
 
 ## Writing a plugin
 
@@ -102,9 +114,10 @@ for a plugin what its sandbox would refuse.
 
 ### The sandbox
 
-A plugin sees the system directories, its own directory, its data directory, a
-private `/tmp`, and what `fs.*` and `exec:` grant. It has no network unless
-granted a port, no environment of yours, and cannot reach the `ws` config
+A plugin sees the system directories, everything in the folder holding its
+binary (so give it a folder of its own), its data directory, a private `/tmp`,
+and what `fs.*` and `exec:` grant. It has no network unless granted a port (and
+no DNS even then), no environment of yours, and cannot reach the `ws` config
 directory, other plugins' data, the Docker socket or your session's runtime
 directory. Symlinks are not followed below anything it can write.
 
@@ -141,15 +154,18 @@ remotes fail. `git.pull` only fast-forwards.
   go eight deep and may not loop.
 
 Also set: `WS_PLUGIN_NAME`, `WS_PLUGIN_PROTOCOL`, `WS_PLUGIN_DATA_DIR`,
-`WS_PLUGIN_INSTALL_DIR` and, for commands, `WS_PLUGIN_COMMAND`. Standard error
-goes to the daemon log.
+`WS_PLUGIN_INSTALL_DIR` and, for commands, `WS_PLUGIN_COMMAND`. In daemon mode,
+standard error goes to the daemon log; a command writes to your terminal.
 
 ## Where things are
 
-| Path                               | Content                  |
-| :--------------------------------- | :----------------------- |
-| `~/.config/ws/plugins/<id>.json`   | Manifests                |
-| `~/.config/ws/plugin-grants.json`  | What you granted         |
-| `~/.config/ws/plugin-remotes.json` | Git remotes you approved |
-| `~/.config/ws/plugins/audit.jsonl` | Audit log, rotated       |
-| `~/.local/share/ws/plugins/<id>/`  | A plugin's own data      |
+| Path                               | Content                             |
+| :--------------------------------- | :---------------------------------- |
+| `~/.config/ws/plugins/<id>.json`   | Manifests                           |
+| `~/.config/ws/plugin-grants.json`  | What you granted                    |
+| `~/.config/ws/plugin-remotes.json` | Git remotes you approved            |
+| `~/.config/ws/plugins/audit.jsonl` | Audit log, rotated                  |
+| `~/.local/share/ws/plugins/<id>/`  | A plugin's own data                 |
+| `~/.config/ws/plugin-bin/<id>/`    | The verified copy that is run       |
+| `~/.config/ws/remotes/`            | Host-only mirrors for push and pull |
+| `~/.local/share/ws/sandbox/<id>/`  | Sandbox scratch space               |

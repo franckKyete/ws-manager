@@ -2,6 +2,7 @@
 //! that consent is testable and the CLI stays a thin shell.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,7 +10,7 @@ use ws_plugin_api::{Manifest, Permission, WsPermission};
 
 use crate::api;
 use crate::audit::{AuditLog, Event, Kind};
-use crate::consent::{consent_or_fail, risk_label, ConsentRequest, Prompter};
+use crate::consent::{consent_or_fail, printable, risk_label, ConsentRequest, Prompter};
 use crate::fsutil::{ensure_private_dir, write_private_atomic};
 use crate::gitops::remote_port;
 use crate::grants::{evaluate, GrantState, GrantStore};
@@ -35,9 +36,46 @@ pub struct Check {
     pub what: String,
 }
 
-/// Text from outside, safe to print on a terminal.
-fn printable(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+/// What the user accepted: permissions, remotes, and what to tell them about the rest.
+struct Consent {
+    permissions: Vec<Permission>,
+    remotes: Vec<(PathBuf, String, String)>,
+    notes: String,
+}
+
+/// The id as the manifest format allows it: safe to use as a path component.
+fn plain_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A password or token in a URL: it is not ours to print or to keep.
+fn has_secret(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority.rfind('@').is_some_and(|at| {
+        // Over HTTP a lone user name is usually a token.
+        scheme.starts_with("http") || authority[..at].contains(':')
+    })
+}
+
+/// Let the user's own deletion succeed on directories a plugin made unreadable. Symlinks
+/// are left alone.
+fn make_writable(dir: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        make_writable(&entry.path());
+    }
 }
 
 fn describe(state: &GrantState) -> String {
@@ -52,13 +90,24 @@ fn describe(state: &GrantState) -> String {
     }
 }
 
+/// Every installed plugin that reaches `id`, directly or through others.
 fn callers<'a>(id: &str, plugins: &'a BTreeMap<String, Manifest>) -> Vec<&'a str> {
-    let wanted = Permission::PluginCall(id.to_string());
-    plugins
-        .values()
-        .filter(|m| m.all_permissions().any(|p| *p == wanted))
-        .map(|m| m.id.as_str())
-        .collect()
+    let mut found: Vec<&str> = vec![];
+    let mut targets = vec![id.to_string()];
+    while let Some(target) = targets.pop() {
+        let wanted = Permission::PluginCall(target);
+        for m in plugins.values() {
+            if m.id != id
+                && !found.contains(&m.id.as_str())
+                && m.all_permissions().any(|p| *p == wanted)
+            {
+                found.push(&m.id);
+                targets.push(m.id.clone());
+            }
+        }
+    }
+    found.sort_unstable();
+    found
 }
 
 impl Manager {
@@ -136,14 +185,17 @@ impl Manager {
         self.policy(&manifest, &asked)?;
 
         let chosen = self.consent(&manifest, &installed, prompter)?;
+        // Never let a running daemon see the new binary with the old grant.
+        self.grants()
+            .forget(&manifest.id)
+            .map_err(|e| format!("grant store: {e}"))?;
         let dir = self.dirs().manifests();
         ensure_private_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         write_private_atomic(&self.dirs().manifest_file(&manifest.id), text.as_bytes())
             .map_err(|e| format!("cannot install the manifest: {e}"))?;
         self.record(&manifest.id, Kind::Install, manifest.version.clone());
-        self.save_grant(&manifest, &chosen.0)?;
-        self.approve(chosen.1)?;
-        Ok(format!("Installed '{}'.", manifest.id))
+        self.apply(&manifest, &chosen)?;
+        Ok(format!("Installed '{}'.{}", manifest.id, chosen.notes))
     }
 
     /// Ask again for everything an installed plugin requests.
@@ -154,53 +206,71 @@ impl Manager {
         }
         let installed = self.registry()?.plugins;
         let chosen = self.consent(&manifest, &installed, prompter)?;
-        self.save_grant(&manifest, &chosen.0)?;
-        self.approve(chosen.1)?;
-        Ok(format!("Granted '{id}'."))
+        self.apply(&manifest, &chosen)?;
+        Ok(format!("Granted '{id}'.{}", chosen.notes))
     }
 
     /// Permissions, then, for a plugin that may push or pull, the remotes it may reach.
-    #[allow(clippy::type_complexity)]
     fn consent(
         &self,
         m: &Manifest,
         installed: &BTreeMap<String, Manifest>,
         mut prompter: Option<&mut dyn Prompter>,
-    ) -> Result<(Vec<Permission>, Vec<(PathBuf, String, String)>), String> {
+    ) -> Result<Consent, String> {
+        // Fail before asking anything if the answers could not be stored.
+        self.grants()
+            .load()
+            .map_err(|e| format!("grant store: {e}"))?;
         let mut request = ConsentRequest::for_manifest(m).with_callees(m, installed);
         request.callers = callers(&m.id, installed)
             .into_iter()
             .map(str::to_string)
             .collect();
-        let granted = match prompter {
+        request.replaces = installed
+            .get(&m.id)
+            .filter(|old| *old != m)
+            .map(|old| old.version.clone());
+        let permissions = match prompter {
             Some(ref mut p) => consent_or_fail(&request, Some(&mut **p)),
             None => consent_or_fail(&request, None),
         }
         .map_err(|e| e.to_string())?;
         let mut remotes = vec![];
-        if granted.contains(&Permission::Ws(WsPermission::GitWrite)) {
+        let mut notes = String::new();
+        if permissions.contains(&Permission::Ws(WsPermission::GitWrite)) {
             if let Some(p) = prompter {
                 let store = RemoteStore::new(self.dirs());
-                for (root, repo, url) in self.origins() {
-                    let before = store.approved(&root, &repo).map_err(|e| e.to_string())?;
+                let (found, skipped) = self.origins();
+                for why in skipped {
+                    notes += &format!("\nNo push or pull for {}", printable(&why));
+                }
+                for (root, repo, url) in found {
+                    let before = store
+                        .approved(&m.id, &root, &repo)
+                        .map_err(|e| e.to_string())?;
                     if before.as_deref() == Some(url.as_str()) {
                         continue;
                     }
-                    let project = printable(&root.display().to_string());
-                    let shown = printable(&repo);
-                    if p.confirm_remote(&project, &shown, &url, before.as_deref()) {
+                    let project = root.display().to_string();
+                    if p.confirm_remote(&project, &repo, &url, before.as_deref()) {
                         remotes.push((root, repo, url));
                     }
                 }
             }
         }
-        Ok((granted, remotes))
+        Ok(Consent {
+            permissions,
+            remotes,
+            notes,
+        })
     }
 
-    /// The `origin` of every repository of every registered project, as far as it is a
-    /// network remote. Read with `git config --file`, which only parses the file.
-    fn origins(&self) -> Vec<(PathBuf, String, String)> {
+    /// The `origin` of every repository of every registered project that can be approved,
+    /// and why the others cannot. Read with `git config --file`, which only parses the file.
+    #[allow(clippy::type_complexity)]
+    fn origins(&self) -> (Vec<(PathBuf, String, String)>, Vec<String>) {
         let mut found = vec![];
+        let mut skipped = vec![];
         for root in &self.ctx.project_roots {
             let Ok(manager) = api::manager(root) else {
                 continue;
@@ -208,6 +278,14 @@ impl Manager {
             let mut repos: Vec<_> = manager.config.repositories.iter().collect();
             repos.sort_by(|a, b| a.0.cmp(b.0));
             for (name, repo) in repos {
+                let plain = name.len() <= 64
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+                if !plain {
+                    skipped.push(format!("a repository with an unusual name: {name:.64}"));
+                    continue;
+                }
                 let config = manager.resolve_bare_path(&repo.bare).join("config");
                 let inside = config
                     .canonicalize()
@@ -215,6 +293,9 @@ impl Manager {
                     .zip(root.canonicalize().ok())
                     .is_some_and(|(c, r)| c.starts_with(r) && c.is_file());
                 if !inside {
+                    skipped.push(format!(
+                        "'{name}': its repository is not inside the project"
+                    ));
                     continue;
                 }
                 let out = Command::new("git")
@@ -224,12 +305,35 @@ impl Manager {
                     .output();
                 let Ok(out) = out else { continue };
                 let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if remote_port(&url).is_some() {
+                if has_secret(&url) {
+                    skipped.push(format!("'{name}': its URL contains a password or token"));
+                } else if remote_port(&url).is_none() {
+                    skipped.push(format!("'{name}': origin is not a plain network URL"));
+                } else {
                     found.push((root.clone(), name.clone(), url));
                 }
             }
         }
-        found
+        (found, skipped)
+    }
+
+    /// Record what the user accepted.
+    fn apply(&self, m: &Manifest, consent: &Consent) -> Result<(), String> {
+        self.save_grant(m, &consent.permissions)?;
+        let store = RemoteStore::new(self.dirs());
+        if !consent
+            .permissions
+            .contains(&Permission::Ws(WsPermission::GitWrite))
+        {
+            return store.forget(&m.id).map_err(|e| e.to_string());
+        }
+        for (root, repo, url) in &consent.remotes {
+            store
+                .approve(&m.id, root, repo, url)
+                .map_err(|e| format!("cannot record the remote: {e}"))?;
+            self.record(&m.id, Kind::Grant, format!("remote {repo} {url}"));
+        }
+        Ok(())
     }
 
     fn save_grant(&self, m: &Manifest, chosen: &[Permission]) -> Result<(), String> {
@@ -239,16 +343,6 @@ impl Manager {
             .map_err(|e| format!("grant store: {e}"))?;
         let names: Vec<_> = chosen.iter().map(|p| p.to_string()).collect();
         self.record(&m.id, Kind::Grant, names.join(" "));
-        Ok(())
-    }
-
-    fn approve(&self, remotes: Vec<(PathBuf, String, String)>) -> Result<(), String> {
-        let store = RemoteStore::new(self.dirs());
-        for (root, repo, url) in remotes {
-            store
-                .approve(&root, &repo, &url)
-                .map_err(|e| format!("cannot record the remote: {e}"))?;
-        }
         Ok(())
     }
 
@@ -265,6 +359,11 @@ impl Manager {
         if removed.is_empty() {
             return Err(format!("'{id}' was not granted any of those"));
         }
+        if removed.contains(&Permission::Ws(WsPermission::GitWrite)) {
+            RemoteStore::new(self.dirs())
+                .forget(id)
+                .map_err(|e| e.to_string())?;
+        }
         let names: Vec<_> = removed.iter().map(|p| p.to_string()).collect();
         self.record(id, Kind::Revoke, names.join(" "));
         Ok(format!("Revoked from '{id}': {}", names.join(", ")))
@@ -273,13 +372,17 @@ impl Manager {
     /// Take everything back; the plugin stays installed.
     pub fn disable(&self, id: &str) -> Result<String, String> {
         self.grants().revoke_all(id).map_err(|e| e.to_string())?;
+        RemoteStore::new(self.dirs())
+            .forget(id)
+            .map_err(|e| e.to_string())?;
         self.record(id, Kind::Revoke, "everything");
         Ok(format!(
             "Disabled '{id}'. `ws plugin grant {id}` enables it again."
         ))
     }
 
-    /// Remove the manifest and grant; delete the plugin's data only if `delete_data` says so.
+    /// Remove a plugin; delete its data only if `delete_data` says so. The manifest goes
+    /// last, so that a run which fails part way can be repeated.
     pub fn uninstall(
         &self,
         id: &str,
@@ -292,19 +395,33 @@ impl Manager {
         if !known {
             return Err(format!("no plugin '{id}' is installed"));
         }
-        std::fs::remove_file(&file).map_err(|e| format!("cannot remove the manifest: {e}"))?;
-        self.grants().forget(id).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_dir_all(self.dirs().config.join("plugin-bin").join(id));
-        self.record(id, Kind::Uninstall, "");
-        let data = self.dirs().plugin_data(id);
-        if data.is_dir() {
-            if !delete_data(&data) {
-                return Ok(format!("Uninstalled '{id}'; kept {}.", data.display()));
-            }
-            std::fs::remove_dir_all(&data)
-                .map_err(|e| format!("cannot delete {}: {e}", data.display()))?;
+        let remove_manifest =
+            || std::fs::remove_file(&file).map_err(|e| format!("cannot remove the manifest: {e}"));
+        // Such a file name is not a plugin: nothing else belongs to it.
+        if !plain_id(id) {
+            remove_manifest()?;
+            return Ok(format!("Removed {}.", file.display()));
         }
-        Ok(format!("Uninstalled '{id}'."))
+        self.grants().forget(id).map_err(|e| e.to_string())?;
+        RemoteStore::new(self.dirs())
+            .forget(id)
+            .map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(self.dirs().config.join("plugin-bin").join(id));
+        let _ = std::fs::remove_dir_all(self.dirs().data.join("sandbox").join(id));
+        let data = self.dirs().plugin_data(id);
+        let mut kept = String::new();
+        if data.is_dir() {
+            if delete_data(&data) {
+                make_writable(&data);
+                std::fs::remove_dir_all(&data)
+                    .map_err(|e| format!("cannot delete {}: {e}", data.display()))?;
+            } else {
+                kept = format!("; kept {}", data.display());
+            }
+        }
+        remove_manifest()?;
+        self.record(id, Kind::Uninstall, "");
+        Ok(format!("Uninstalled '{id}'{kept}."))
     }
 
     pub fn list(&self) -> Result<String, String> {
@@ -362,10 +479,21 @@ impl Manager {
             .map_or("never".to_string(), |e| {
                 format!("{:?} at {}: {}", e.kind, e.ts, printable(&e.detail))
             });
+        let remotes: String = RemoteStore::new(self.dirs())
+            .list(id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|(root, repo, url)| {
+                format!(
+                    "  remote:     {}\n",
+                    printable(&format!("{repo} in {root}: {url}"))
+                )
+            })
+            .collect();
         Ok(format!(
             "{id} {} ({})\n  state:      {}\n  binary:     {} ({binary})\n  autostart:  {}\n  \
              requested:  {}\n  granted:    {}\n  commands:   {}\n  methods:    {}\n  \
-             callable by: {}\n  last start: {last}\n",
+             callable by: {}\n  last start: {last}\n{remotes}",
             m.version,
             m.name,
             describe(&evaluate(&m, grant.as_ref())),
@@ -390,7 +518,9 @@ impl Manager {
     /// Everything that would keep a plugin from running.
     pub fn doctor(&self) -> Vec<Check> {
         let check = |ok: bool, what: String| Check { ok, what };
-        let mut checks = vec![match check_support() {
+        let support = check_support();
+        let supported = support.is_ok();
+        let mut checks = vec![match support {
             Ok(()) => check(
                 true,
                 "kernel sandbox (Landlock, user namespaces)".to_string(),
@@ -417,10 +547,16 @@ impl Manager {
         for (id, m) in &registry.plugins {
             let grant = grants.as_ref().ok().and_then(|g| g.get(id));
             let state = evaluate(m, grant);
+            // Switched off on purpose is not a fault.
+            if state == GrantState::Revoked {
+                checks.push(check(true, format!("{id}: disabled")));
+                continue;
+            }
             let problem = match entry_matches(m) {
                 Err(e) => Some(e),
                 Ok(false) => Some("binary does not match entry_sha256".to_string()),
                 Ok(true) if state != GrantState::Granted => Some(describe(&state)),
+                Ok(true) if !supported => Some("cannot run without the sandbox".to_string()),
                 Ok(true) => {
                     let granted = grant.map(|g| g.granted.clone()).unwrap_or_default();
                     self.policy(m, &granted).err()
@@ -432,5 +568,28 @@ impl Manager {
             });
         }
         checks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_and_path_like_ids_are_recognised() {
+        for url in [
+            "https://token@host/r",
+            "https://u:p@host/r",
+            "ssh://u:p@host/r",
+        ] {
+            assert!(has_secret(url), "{url}");
+        }
+        for url in ["https://host/r", "ssh://git@host/r", "git@host:o/r"] {
+            assert!(!has_secret(url), "{url}");
+        }
+        assert!(plain_id("probe-2"));
+        for id in ["..", ".", "", "a/b", "-a", "A"] {
+            assert!(!plain_id(id), "{id}");
+        }
     }
 }

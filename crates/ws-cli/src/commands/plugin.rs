@@ -1,7 +1,7 @@
 //! Commands contributed by plugins. They run in the same sandbox as the daemon's plugins,
 //! on the user's terminal. Plugins need Linux; elsewhere there are none.
 
-use clap::{Arg, Command, CommandFactory};
+use clap::{Arg, Command, CommandFactory, Subcommand};
 
 use crate::cli::PluginAction;
 
@@ -19,7 +19,7 @@ pub fn reserved_names() -> Vec<String> {
         .collect()
 }
 
-/// The help of the built-in `plugin` command, hidden until there is a plugin.
+/// The help of the built-in `plugin` command, listed once there is a plugin.
 const MANAGEMENT: (&str, &str) = ("plugin", "Manage plugins");
 
 /// The `(name, about)` of what installed plugins add: `plugin` itself, then their
@@ -64,7 +64,8 @@ pub fn installed_commands() -> Vec<(String, String)> {
 pub fn augment(mut cli: Command, commands: &[(String, String)]) -> Command {
     for (name, about) in commands {
         if name == MANAGEMENT.0 {
-            cli = cli.mut_subcommand(name, |c| c.hide(false));
+            let command = Command::new(name.clone()).about(about.clone());
+            cli = cli.subcommand(PluginAction::augment_subcommands(command));
             continue;
         }
         cli = cli.subcommand(
@@ -134,7 +135,8 @@ pub fn execute_plugin(action: &PluginAction) -> Result<(), String> {
 
     let manager = manager()?;
     // Consent is only ever given at a terminal.
-    let mut terminal = std::io::stdin().is_terminal().then(|| TextPrompter {
+    let visible = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut terminal = visible.then(|| TextPrompter {
         input: std::io::stdin().lock(),
         out: std::io::stderr(),
     });

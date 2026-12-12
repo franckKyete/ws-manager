@@ -231,18 +231,17 @@ pub enum Commands {
         action: Option<ServiceAction>,
     },
 
-    /// Listed in help only once a plugin is installed.
-    #[command(hide = true, about = "Manage plugins")]
-    Plugin(PluginArgs),
-
     #[command(about = "Track local activity and sync time reports")]
     Activity(ActivityCommandArgs),
 }
 
 // Subcommand Argument Structs
 
-#[derive(Args, Debug)]
-pub struct PluginArgs {
+/// `ws plugin ...`. Parsed on its own and only listed in `ws --help` once a plugin is
+/// installed, so that `ws` is unchanged for users without plugins.
+#[derive(Parser, Debug)]
+#[command(name = "ws plugin", about = "Manage plugins")]
+pub struct PluginCli {
     #[command(subcommand)]
     pub action: PluginAction,
 }

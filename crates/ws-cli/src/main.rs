@@ -53,6 +53,22 @@ fn main() {
         process::exit(commands::plugin::run(name, &full_args[2..]))
     }
 
+    if full_args.get(1).is_some_and(|a| a == "plugin") {
+        let args = std::iter::once("ws plugin".to_string()).chain(full_args.drain(2..));
+        let result = match PluginCli::try_parse_from(args) {
+            Ok(cli) => commands::plugin::execute_plugin(&cli.action),
+            Err(e) => {
+                let _ = e.print();
+                process::exit(if e.use_stderr() { 1 } else { 0 });
+            }
+        };
+        if let Err(e) = result {
+            OutputHandler::print_err(&e);
+            process::exit(1);
+        }
+        return;
+    }
+
     // Without plugins, parsing and help are exactly what they were.
     let parsed = if plugins.is_empty() {
         Cli::try_parse_from(&full_args)
@@ -60,10 +76,12 @@ fn main() {
         commands::plugin::augment(Cli::command(), &plugins)
             .try_get_matches_from(&full_args)
             .and_then(|matches| match matches.subcommand() {
-                Some((name, _)) if plugin_names.iter().any(|p| p == name) => Err(clap::Error::raw(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    format!("ws options are not supported before '{name}'\n"),
-                )),
+                Some((name, _)) if name == "plugin" || plugin_names.iter().any(|p| p == name) => {
+                    Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("ws options are not supported before '{name}'\n"),
+                    ))
+                }
                 _ => Cli::from_arg_matches(&matches),
             })
     };
@@ -106,15 +124,6 @@ fn main() {
             return;
         }
         _ => {}
-    }
-
-    // Managing plugins needs no project.
-    if let Commands::Plugin(args) = &command {
-        if let Err(e) = commands::plugin::execute_plugin(&args.action) {
-            OutputHandler::print_err(&e);
-            process::exit(1);
-        }
-        return;
     }
 
     // 2. Handle migration without requiring an already-migrated/loadable config.
@@ -505,7 +514,6 @@ fn main() {
                 Ok(())
             }
         },
-        Commands::Plugin(_) => unreachable!("handled before loading a project"),
         Commands::Activity(args) => execute_activity(args.action),
         Commands::Daemon { tick, action: _ } => execute_daemon(Some(tick)),
         Commands::Service { action } => dispatch_service_action(action),
