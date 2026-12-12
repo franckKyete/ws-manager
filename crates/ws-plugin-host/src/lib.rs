@@ -3,9 +3,11 @@
 //! This first slice has no process spawning: discovery, hash-pinned grants,
 //! the consent state machine and the audit log.
 
+pub mod api;
 pub mod audit;
 pub mod conn;
 pub mod consent;
+pub mod events;
 pub mod grants;
 pub mod paths;
 pub mod policy;
@@ -13,5 +15,6 @@ pub mod registry;
 pub mod runtime;
 pub mod sandbox;
 pub mod supervisor;
+pub mod watch;
 
 mod fsutil;

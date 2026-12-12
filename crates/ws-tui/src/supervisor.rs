@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{create_dir_all, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,6 +48,8 @@ pub struct ManagedService {
     pub pid: Arc<Mutex<Option<u32>>>,
     pub start_time: Instant,
     pub raw_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    /// Bytes of output seen so far: cheap for observers to poll for new output.
+    pub output_bytes: Arc<AtomicU64>,
 }
 
 impl ManagedService {
@@ -62,6 +64,7 @@ impl ManagedService {
             pid: Arc::new(Mutex::new(None)),
             start_time: Instant::now(),
             raw_tx,
+            output_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -189,6 +192,7 @@ impl ProcessSupervisor {
         let port_clone = service.detected_port.clone();
         let status_clone = service.status.clone();
         let raw_tx_clone = service.raw_tx.clone();
+        let output_bytes = service.output_bytes.clone();
         let log_file_path = self
             .log_dir
             .as_ref()
@@ -225,6 +229,8 @@ impl ProcessSupervisor {
                 if let Ok(mut buf_guard) = buffer_clone.try_write() {
                     buf_guard.feed_bytes(&buf[..n]);
                 }
+
+                output_bytes.fetch_add(n as u64, Ordering::Relaxed);
 
                 // Broadcast raw output stream to attached bridge clients
                 let _ = raw_tx_clone.send(buf[..n].to_vec());

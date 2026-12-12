@@ -4,6 +4,7 @@ members = [
     "crates/ws-tui",
     "crates/ws-core",
     "crates/ws-plugin-api",
+    "examples/ws-plugin-probe",
     "crates/ws-plugin-host",
     "crates/ws-cli",
     "crates/ws-dashboard",

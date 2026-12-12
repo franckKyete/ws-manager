@@ -1274,13 +1274,15 @@ impl WorkspaceManager {
         if !sock_path.exists() {
             return None;
         }
-        use std::io::{Read, Write};
+        use std::io::{BufRead, Read, Write};
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(&sock_path).ok()?;
         let _ = stream.write_all(b"{\"type\":\"GetState\"}\n");
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).ok()?;
-        let resp: serde_json::Value = serde_json::from_slice(&buf[..n]).ok()?;
+        let mut reply = Vec::new();
+        std::io::BufReader::new(stream.take(4 * 1024 * 1024))
+            .read_until(b'\n', &mut reply)
+            .ok()?;
+        let resp: serde_json::Value = serde_json::from_slice(&reply).ok()?;
         if resp.get("type").and_then(|v| v.as_str()) == Some("State") {
             let mut map = HashMap::new();
             if let Some(svcs) = resp.get("services").and_then(|v| v.as_array()) {

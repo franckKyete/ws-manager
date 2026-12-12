@@ -99,7 +99,10 @@ impl Permission {
         match self {
             Self::Ws(w) => w.risk(),
             Self::PluginCall(_) | Self::FsRead(_) => Risk::Medium,
-            Self::FsWrite(_) | Self::NetPort(_) | Self::Exec(_) => Risk::High,
+            Self::NetPort(_) | Self::Exec(_) => Risk::High,
+            // Files the user later runs or that configure their tools (git config,
+            // project setup commands, scripts) turn a write into running code as them.
+            Self::FsWrite(_) => Risk::Highest,
         }
     }
 
@@ -281,7 +284,7 @@ mod tests {
         let risk = |s: &str| s.parse::<Permission>().unwrap().risk();
         assert_eq!(risk("ws.workspaces.read"), Risk::Low);
         assert_eq!(risk("ws.process.output"), Risk::Medium);
-        assert_eq!(risk("fs.write:/x"), Risk::High);
+        assert_eq!(risk("fs.write:/x"), Risk::Highest);
         assert_eq!(risk("ws.process.input"), Risk::Highest);
         assert!("ws.exec.run"
             .parse::<Permission>()

@@ -5,24 +5,43 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ws_core::plugin::PluginRuntime;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::api::{CoreApi, Roots};
+
 use crate::supervisor::{Supervisor, SupervisorConfig};
+use crate::watch::Watcher;
 
 const ROOTS_REFRESH: Duration = Duration::from_secs(30);
 
 pub struct HostRuntime {
     sup: Supervisor,
+    /// Polls on its own thread, so nothing it reads can stall the daemon loop.
+    watcher: Option<Watcher>,
+    stop: Arc<AtomicBool>,
     /// The manifest directory and the grants file: both are replaced atomically on change.
     watched: [PathBuf; 2],
     stamps: [Option<SystemTime>; 2],
-    project_roots: Box<dyn Fn() -> Vec<PathBuf>>,
+    project_roots: Roots,
     last_roots: Instant,
 }
 
 impl HostRuntime {
-    pub fn new(cfg: SupervisorConfig, project_roots: Box<dyn Fn() -> Vec<PathBuf>>) -> Self {
+    /// Serves the core API to the plugins and feeds them events.
+    pub fn new(mut cfg: SupervisorConfig, project_roots: Roots) -> Self {
+        cfg.handler = Arc::new(CoreApi {
+            dirs: cfg.dirs.clone(),
+            roots: Arc::clone(&project_roots),
+            status: Arc::clone(&cfg.status),
+            log: Arc::clone(&cfg.log),
+        });
+        let watcher = Watcher::new(Arc::clone(&cfg.broker), Arc::clone(&project_roots));
         let watched = [cfg.dirs.manifests(), cfg.dirs.grants_file()];
         Self {
             sup: Supervisor::new(cfg),
+            watcher: Some(watcher),
+            stop: Arc::default(),
             watched,
             stamps: [None; 2],
             project_roots,
@@ -43,6 +62,15 @@ impl PluginRuntime for HostRuntime {
             .set_project_roots((self.project_roots)(), Instant::now());
         self.stamps = self.stamps();
         self.sup.start_all(Instant::now());
+        if let Some(mut watcher) = self.watcher.take() {
+            let stop = Arc::clone(&self.stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    watcher.tick(Instant::now());
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
+        }
     }
 
     fn tick(&mut self) {
@@ -61,6 +89,7 @@ impl PluginRuntime for HostRuntime {
     }
 
     fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
         self.sup.shutdown();
     }
 }
