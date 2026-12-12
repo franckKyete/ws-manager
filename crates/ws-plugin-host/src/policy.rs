@@ -37,6 +37,8 @@ pub struct Policy {
 pub enum PolicyError {
     #[error("'{grant}' would expose protected path '{protected}'")]
     Protected { grant: String, protected: String },
+    #[error("'{grant}' leads through a symlink out of the writable grant around it")]
+    Escapes { grant: String },
     #[error("${{PROJECT_ROOTS}} used but no project roots are registered")]
     NoProjectRoots,
 }
@@ -140,11 +142,26 @@ impl Policy {
             }
         };
         check("entry (install directory)", install)?;
+        // The writable paths as granted, before symlinks are resolved.
+        let mut writable = vec![];
+        for g in granted {
+            if let Permission::FsWrite(s) = g {
+                writable.extend(expand(s, &ctx.project_roots)?);
+            }
+        }
         for g in granted {
             match g {
                 Permission::FsRead(s) | Permission::FsWrite(s) => {
-                    for path in expand(s, &ctx.project_roots)? {
-                        let path = check(&g.to_string(), &path)?;
+                    for literal in expand(s, &ctx.project_roots)? {
+                        let path = check(&g.to_string(), &literal)?;
+                        // A plugin that can write above this path can redirect it.
+                        if writable.iter().any(|w| {
+                            *w != literal && literal.starts_with(w) && !path.starts_with(canon(w))
+                        }) {
+                            return Err(PolicyError::Escapes {
+                                grant: g.to_string(),
+                            });
+                        }
                         if matches!(g, Permission::FsRead(_)) {
                             policy.read_only.push(path);
                         } else {
@@ -222,6 +239,26 @@ mod tests {
         assert!(pol
             .read_write
             .contains(&"/home/u/.local/share/ws/plugins/probe".into()));
+    }
+
+    #[test]
+    fn a_grant_redirected_out_of_the_writable_one_around_it_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canon(tmp.path()).join("project");
+        let outside = canon(tmp.path()).join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("docs")).unwrap();
+        let mut ctx = ctx();
+        ctx.project_roots = vec![root];
+        let granted = [
+            p("fs.write:${PROJECT_ROOTS}"),
+            p("fs.read:${PROJECT_ROOTS}/docs"),
+        ];
+        assert!(matches!(
+            Policy::for_plugin(&manifest(json!({})), &granted, &ctx),
+            Err(PolicyError::Escapes { .. })
+        ));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use ws_plugin_api::{Manifest, Permission, Request, Response};
-use ws_plugin_host::conn::RequestHandler;
+use ws_plugin_host::conn::{Caller, RequestHandler};
 use ws_plugin_host::grants::GrantStore;
 use ws_plugin_host::paths::PluginDirs;
 use ws_plugin_host::supervisor::{Supervisor, SupervisorConfig};
@@ -410,7 +410,7 @@ fn plugins_come_back_once_a_corrupt_grant_store_is_repaired() {
 struct Huge;
 
 impl RequestHandler for Huge {
-    fn handle(&self, _: &str, _: &[Permission], req: &Request) -> Response {
+    fn handle(&self, _: &Caller, req: &Request) -> Response {
         Response::ok(req.id, json!("x".repeat(1024 * 1024)))
     }
 }

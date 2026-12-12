@@ -78,6 +78,9 @@ pub enum DaemonRequest {
         service: String,
     },
     StopAll,
+    StopService {
+        service: String,
+    },
     /// The visible screen of a service as plain text.
     GetScreen {
         service: String,
@@ -437,6 +440,16 @@ impl SessionDaemon {
                     supervisor.stop_all().await;
                     should_stop_daemon = true;
                     DaemonResponse::Success
+                }
+                Ok(DaemonRequest::StopService { service }) => {
+                    if supervisor.services.contains_key(&service) {
+                        supervisor.stop_service(&service).await;
+                        DaemonResponse::Success
+                    } else {
+                        DaemonResponse::Error {
+                            message: format!("Service '{}' not found", service),
+                        }
+                    }
                 }
                 Ok(DaemonRequest::GetScreen { service }) => screen_of(&supervisor, &service, 0),
                 Ok(DaemonRequest::GetScrollback { service, offset }) => {
