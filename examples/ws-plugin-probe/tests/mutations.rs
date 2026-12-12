@@ -129,9 +129,11 @@ fn mutations_run_inside_the_sandbox_and_processes_die_with_their_grant() {
     git(&feat, &["commit", "-qm", "work"]);
     let (_remote, port) = serve(&remotes);
     let url = format!("git://127.0.0.1:{port}/app.git");
-    RemoteStore::new(&env.dirs)
-        .approve(&env.root, "app", &url)
-        .unwrap();
+    for plugin in ["writer", "reader", "thief"] {
+        RemoteStore::new(&env.dirs)
+            .approve(plugin, &env.root, "app", &url)
+            .unwrap();
+    }
     // The repository's own idea of its remote is not believed: a plugin can write it.
     git(&remotes, &["init", "-q", "--bare", "elsewhere.git"]);
     let elsewhere = format!("git://127.0.0.1:{port}/elsewhere.git");

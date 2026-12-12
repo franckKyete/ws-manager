@@ -91,6 +91,12 @@ fn read_entry(path: &str) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Whether the binary on disk is the one the manifest names.
+pub fn entry_matches(m: &Manifest) -> Result<bool, String> {
+    let bytes = read_entry(&m.entry).map_err(|e| format!("cannot read {}: {e}", m.entry))?;
+    Ok(hex::encode(Sha256::digest(&bytes)) == m.entry_sha256)
+}
+
 /// Write the verified bytes where no plugin grant can reach, so what runs is exactly what
 /// was hashed even if the original is swapped meanwhile.
 fn verified_copy(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> std::io::Result<PathBuf> {

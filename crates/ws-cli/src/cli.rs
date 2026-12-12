@@ -237,6 +237,45 @@ pub enum Commands {
 
 // Subcommand Argument Structs
 
+/// `ws plugin ...`. Parsed on its own and only listed in `ws --help` once a plugin is
+/// installed, so that `ws` is unchanged for users without plugins.
+#[derive(Parser, Debug)]
+#[command(name = "ws plugin", about = "Manage plugins")]
+pub struct PluginCli {
+    #[command(subcommand)]
+    pub action: PluginAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginAction {
+    #[command(alias = "ls", about = "List installed plugins")]
+    List,
+    #[command(about = "Show one plugin's permissions and state")]
+    Status { id: String },
+    #[command(about = "Install a plugin from its manifest, after asking for consent")]
+    Install { manifest: PathBuf },
+    #[command(about = "Ask again for a plugin's permissions")]
+    Grant { id: String },
+    #[command(about = "Take permissions back from a plugin")]
+    Revoke {
+        id: String,
+        #[arg(required = true, help = "Permissions, such as ws.git.write")]
+        permissions: Vec<String>,
+    },
+    #[command(about = "Take every permission back, keeping the plugin installed")]
+    Disable { id: String },
+    #[command(about = "Remove a plugin")]
+    Uninstall { id: String },
+    #[command(about = "Show the audit log")]
+    Audit {
+        id: Option<String>,
+        #[arg(long, default_value_t = 50, help = "Number of events")]
+        limit: usize,
+    },
+    #[command(about = "Check that installed plugins can run")]
+    Doctor,
+}
+
 #[derive(Args, Debug)]
 pub struct CreateArgs {
     #[arg(help = "Workspace name (@<name>)")]

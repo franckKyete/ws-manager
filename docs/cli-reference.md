@@ -1187,3 +1187,11 @@ ws activity ids migrate --keep-aggregates --yes
 - Rebuild mode deletes affected buckets/rollup state and rerolls from raw
   events; it refuses if legacy buckets exist without raw events.
 - A best-effort DB backup (`activity.db.bak-*`) is created before migration.
+
+---
+
+## Plugins
+
+`ws plugin list | status | install | grant | revoke | disable | uninstall | audit | doctor`
+manage plugins, and each installed plugin may add commands of its own. See
+[Plugins](plugins.md). `ws doctor` also checks installed plugins.

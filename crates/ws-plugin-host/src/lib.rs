@@ -11,6 +11,7 @@ pub mod events;
 pub mod gitops;
 pub mod grants;
 pub mod launch;
+pub mod manage;
 pub mod ops;
 pub mod paths;
 pub mod policy;

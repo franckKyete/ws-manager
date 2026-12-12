@@ -107,7 +107,8 @@ fn plugins_add_commands_and_call_each_other() {
     let with = cli.stdout(&["--help"]);
     assert!(with.contains("probe-cli") && with.contains("Exercise the probe plugin"));
     let added: Vec<&str> = with.lines().filter(|l| !help.contains(*l)).collect();
-    assert_eq!(added.len(), 1, "{added:?}");
+    // The command, and `plugin` for managing it.
+    assert_eq!(added.len(), 2, "{added:?}");
     assert!(cli
         .stdout(&["completion", "zsh"])
         .contains("'probe-cli:Exercise the probe plugin'"));

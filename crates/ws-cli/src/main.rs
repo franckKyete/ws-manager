@@ -37,7 +37,12 @@ use helpers::normalize_cli_args_with;
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let plugins = commands::plugin::installed_commands();
-    let plugin_names: Vec<String> = plugins.iter().map(|(name, _)| name.clone()).collect();
+    // The commands plugins provide; `plugin` itself is built in.
+    let plugin_names: Vec<String> = plugins
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| name != "plugin")
+        .collect();
     let normalized = normalize_cli_args_with(&raw_args, &plugin_names);
 
     let mut full_args = vec![std::env::args().next().unwrap_or_else(|| "ws".to_string())];
@@ -48,6 +53,22 @@ fn main() {
         process::exit(commands::plugin::run(name, &full_args[2..]))
     }
 
+    if full_args.get(1).is_some_and(|a| a == "plugin") {
+        let args = std::iter::once("ws plugin".to_string()).chain(full_args.drain(2..));
+        let result = match PluginCli::try_parse_from(args) {
+            Ok(cli) => commands::plugin::execute_plugin(&cli.action),
+            Err(e) => {
+                let _ = e.print();
+                process::exit(if e.use_stderr() { 1 } else { 0 });
+            }
+        };
+        if let Err(e) = result {
+            OutputHandler::print_err(&e);
+            process::exit(1);
+        }
+        return;
+    }
+
     // Without plugins, parsing and help are exactly what they were.
     let parsed = if plugins.is_empty() {
         Cli::try_parse_from(&full_args)
@@ -55,10 +76,12 @@ fn main() {
         commands::plugin::augment(Cli::command(), &plugins)
             .try_get_matches_from(&full_args)
             .and_then(|matches| match matches.subcommand() {
-                Some((name, _)) if plugin_names.iter().any(|p| p == name) => Err(clap::Error::raw(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    format!("ws options are not supported before '{name}'\n"),
-                )),
+                Some((name, _)) if name == "plugin" || plugin_names.iter().any(|p| p == name) => {
+                    Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("ws options are not supported before '{name}'\n"),
+                    ))
+                }
                 _ => Cli::from_arg_matches(&matches),
             })
     };

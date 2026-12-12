@@ -260,3 +260,22 @@ with the same work-capable app (terminal/editor/office). Use
 `ws activity recompute --range today` rebuilds today's buckets/spans from raw
 events. Hub sync for presence/work is still pending. See `ws activity --help`
 and [Configuration](configuration.md#activity-tracking-configwsactivityyml).
+
+---
+
+## Plugin host
+
+```mermaid
+graph LR
+    Daemon["ws daemon"] -->|fd 3, one JSON object per line| P["Sandboxed plugin"]
+    CLI["ws <plugin-command>"] -->|same launcher and sandbox| P
+    Daemon --> Core["Core API"]
+    Core -->|mutations run as ws inside the caller's sandbox| P
+    Core -->|approved remotes only| Mirror["Host-only git mirror"]
+```
+
+- `ws-plugin-api`: manifest, permissions, protocol.
+- `ws-plugin-host`: consent and grants, sandbox (Landlock, seccomp, namespaces),
+  supervisor, core API, events.
+
+The trust model and the protocol are in [Plugins](plugins.md).

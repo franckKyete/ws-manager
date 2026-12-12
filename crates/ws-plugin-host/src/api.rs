@@ -431,7 +431,7 @@ impl CoreApi {
             within(&dir.join(&spec.path), &dir).ok_or_else(|| not_found("its worktree"))?;
         let internal = |e: std::io::Error| err(ErrorCode::Internal, format!("git: {e}"));
         let url = RemoteStore::new(&self.dirs)
-            .approved(&root, repo)
+            .approved(caller.id, &root, repo)
             .map_err(internal)?
             .ok_or_else(|| {
                 err(

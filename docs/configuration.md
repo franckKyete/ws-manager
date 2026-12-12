@@ -590,3 +590,10 @@ activity:
   sync: true # per-project sync enable/disable
   hub_project: org/name # hub mapping (may be auto-created/persisted)
 ```
+
+---
+
+## Plugin manifests (`~/.config/ws/plugins/<id>.json`)
+
+Install them with `ws plugin install`. Fields and permissions are described in
+[Plugins](plugins.md#manifest).
