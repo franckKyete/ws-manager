@@ -8,7 +8,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey};
 use russh::{Channel, ChannelMsg, ChannelStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use crate::errors::{Result, WSError};
@@ -443,19 +443,55 @@ impl Drop for RawModeGuard {
     }
 }
 
+#[cfg(unix)]
+struct NonBlockingStdinGuard {
+    fd: std::os::unix::io::RawFd,
+    orig_flags: libc::c_int,
+}
+
+#[cfg(unix)]
+impl NonBlockingStdinGuard {
+    fn enter() -> io::Result<Self> {
+        let fd = libc::STDIN_FILENO;
+        let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if orig_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let res = unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK) };
+        if res < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, orig_flags })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonBlockingStdinGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::fcntl(self.fd, libc::F_SETFL, self.orig_flags);
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
     let _raw_guard = RawModeGuard::enter();
-    let mut stdin = tokio::io::stdin();
+    let _nonblock_guard = NonBlockingStdinGuard::enter()?;
+    // SAFETY: STDIN_FILENO remains valid and open for the duration of this loop,
+    // and `stdin_fd` is dropped before `_nonblock_guard` restores original flags.
+    let stdin_fd = unsafe { tokio::io::unix::AsyncFd::register(io::stdin()) }
+        .map_err(|e| WSError::Ssh(format!("Failed to register stdin for async I/O: {}", e)))?;
+
     let mut stdout = tokio::io::stdout();
     let mut stdin_buf = [0u8; 1024];
+    let mut stdin_eof = false;
     let mut exit_code: i32 = 0;
 
-    #[cfg(unix)]
     let mut sigwinch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
 
     loop {
-        #[cfg(unix)]
         let sigwinch_fut = async {
             if let Some(ref mut s) = sigwinch {
                 s.recv().await
@@ -463,8 +499,15 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
                 std::future::pending::<Option<()>>().await
             }
         };
-        #[cfg(not(unix))]
-        let sigwinch_fut = std::future::pending::<Option<()>>();
+
+        let stdin_ready_fut = async {
+            if stdin_eof {
+                std::future::pending::<io::Result<tokio::io::unix::AsyncFdReadyGuard<'_, io::Stdin>>>()
+                    .await
+            } else {
+                stdin_fd.readable().await
+            }
+        };
 
         tokio::select! {
             msg = channel.wait() => {
@@ -484,14 +527,34 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
                     _ => {}
                 }
             }
-            read_res = stdin.read(&mut stdin_buf) => {
-                match read_res {
-                    Ok(0) => {
-                        let _ = channel.eof().await;
-                    }
-                    Ok(n) => {
-                        if channel.data(&stdin_buf[..n]).await.is_err() {
-                            break;
+            ready = stdin_ready_fut => {
+                match ready {
+                    Ok(mut guard) => {
+                        match guard.try_io(|_| {
+                            let n = unsafe {
+                                libc::read(
+                                    libc::STDIN_FILENO,
+                                    stdin_buf.as_mut_ptr() as *mut libc::c_void,
+                                    stdin_buf.len(),
+                                )
+                            };
+                            if n < 0 {
+                                Err(io::Error::last_os_error())
+                            } else {
+                                Ok(n as usize)
+                            }
+                        }) {
+                            Ok(Ok(0)) => {
+                                let _ = channel.eof().await;
+                                stdin_eof = true;
+                            }
+                            Ok(Ok(n)) => {
+                                if channel.data(&stdin_buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                            Err(_would_block) => {}
                         }
                     }
                     Err(_) => break,
@@ -506,6 +569,11 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
     }
 
     Ok(exit_code)
+}
+
+#[cfg(not(unix))]
+async fn run_interactive_pty_loop(channel: Channel<Msg>) -> Result<i32> {
+    run_non_interactive_stream_loop(channel).await
 }
 
 pub fn shell_escape(arg: &str) -> String {
