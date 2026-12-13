@@ -1354,7 +1354,7 @@ pub struct WorkerCommandArgs {
 #[derive(Subcommand, Debug)]
 pub enum WorkerAction {
     #[command(
-        about = "Enable this machine to accept remote ws worker connections (verifies sshd is running)"
+        about = "Enable this machine to accept remote ws worker connections (verifies sshd and docker/podman)"
     )]
     Enable {
         #[arg(
@@ -1368,13 +1368,18 @@ pub enum WorkerAction {
             help = "Local SSH server port to verify (default: auto-detected from sshd_config or 22)"
         )]
         ssh_port: Option<u16>,
+        #[arg(
+            long = "runtime",
+            help = "Container runtime to use on this worker: docker or podman (default: auto-detect)"
+        )]
+        runtime: Option<String>,
     },
 
     #[command(about = "Disable this machine from accepting remote ws worker connections")]
     Disable,
 
     #[command(
-        about = "Verify SSH + worker opt-in and register a remote worker in ~/.config/ws/workers.yml"
+        about = "Verify SSH + worker opt-in, interactively warm containers, and register a remote worker"
     )]
     Add {
         #[arg(help = "Worker alias name (e.g. 'buildbox', 'cloud-gpu')")]
@@ -1397,6 +1402,10 @@ pub enum WorkerAction {
         ws_bin: String,
         #[arg(long = "default", help = "Set this worker as the global default")]
         default: bool,
+        #[arg(long = "yes", help = "Non-interactive: skip prompts and accept defaults")]
+        yes: bool,
+        #[arg(long = "no-warm", help = "Skip interactive container warm-up after registration")]
+        no_warm: bool,
     },
 
     #[command(alias = "ls", about = "List configured remote SSH workers")]
@@ -1605,6 +1614,8 @@ mod worker_cli_tests {
             "/srv/ws-workers",
             "--ssh-port",
             "2222",
+            "--runtime",
+            "podman",
         ])
         .unwrap();
         match enable_cli.command {
@@ -1613,10 +1624,12 @@ mod worker_cli_tests {
                     Some(WorkerAction::Enable {
                         remote_root,
                         ssh_port,
+                        runtime,
                     }),
             })) => {
                 assert_eq!(remote_root, "/srv/ws-workers");
                 assert_eq!(ssh_port, Some(2222));
+                assert_eq!(runtime.as_deref(), Some("podman"));
             }
             other => panic!("unexpected command: {:?}", other),
         }

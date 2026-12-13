@@ -3,7 +3,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::errors::{Result, WSError};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Max single frame size (64 MiB compressed).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Target uncompressed batch size per PushBatch frame (~4 MiB).
@@ -90,6 +90,7 @@ pub enum AgentResponse {
         load_avg: String,
         mem_free_mb: u64,
         disk_free_gb: u64,
+        container_runtime: String,
     },
     ProjectReady {
         remote_project_dir: String,

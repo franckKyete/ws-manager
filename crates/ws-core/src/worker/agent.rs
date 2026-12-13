@@ -212,7 +212,7 @@ fn handle_request(
                 }
             }
         }
-        AgentRequest::SystemStatus => collect_system_status(),
+        AgentRequest::SystemStatus => collect_system_status(host_cfg),
         AgentRequest::EnsureProject {
             project_name,
             remote_root,
@@ -509,7 +509,7 @@ fn prune_empty_parents(removed: &Path, stop_at: &Path) {
     }
 }
 
-fn collect_system_status() -> AgentResponse {
+fn collect_system_status(host_cfg: &WorkerHostConfig) -> AgentResponse {
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()))
         .unwrap_or_else(|_| "unknown".to_string());
@@ -544,6 +544,13 @@ fn collect_system_status() -> AgentResponse {
         })
         .unwrap_or(0);
 
+    let container_runtime = host_cfg
+        .container_runtime
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::worker::config::detect_local_container_runtime(None).ok())
+        .unwrap_or_default();
+
     AgentResponse::SystemStatus {
         hostname,
         os,
@@ -552,5 +559,6 @@ fn collect_system_status() -> AgentResponse {
         load_avg,
         mem_free_mb,
         disk_free_gb,
+        container_runtime,
     }
 }

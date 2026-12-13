@@ -23,6 +23,8 @@ pub struct WorkerHostConfig {
     pub allowed_root: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<String>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -36,8 +38,46 @@ impl Default for WorkerHostConfig {
             enabled_at: None,
             allowed_root: default_remote_root(),
             ssh_port: DEFAULT_SSH_PORT,
+            container_runtime: None,
         }
     }
+}
+
+/// Detect a working local container runtime (`docker` or `podman`) usable without sudo.
+pub fn detect_local_container_runtime(preferred: Option<&str>) -> Result<String> {
+    let candidates: Vec<&str> = match preferred {
+        Some(p) if !p.trim().is_empty() => vec![p.trim()],
+        _ => vec!["docker", "podman"],
+    };
+
+    let mut last_err = None;
+    for bin in &candidates {
+        match std::process::Command::new(bin).arg("info").output() {
+            Ok(out) if out.status.success() => return Ok((*bin).to_string()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = Some(format!(
+                    "'{} info' failed: {}",
+                    bin,
+                    if stderr.is_empty() {
+                        format!("exit {}", out.status)
+                    } else {
+                        stderr
+                    }
+                ));
+            }
+            Err(e) => {
+                last_err = Some(format!("'{}' not found ({})", bin, e));
+            }
+        }
+    }
+
+    Err(WSError::Worker(format!(
+        "No working container runtime (docker or podman) detected on this worker ({}). \
+         Install Docker or Podman and ensure the current user can run '{} info' without sudo.",
+        last_err.unwrap_or_else(|| "none available".to_string()),
+        candidates[0]
+    )))
 }
 
 pub fn worker_host_config_path() -> Result<PathBuf> {
@@ -655,6 +695,7 @@ repositories:
             enabled_at: Some("2026-12-12T18:00:00Z".to_string()),
             allowed_root: "~/ws-workers".to_string(),
             ssh_port: 2222,
+            container_runtime: Some("docker".to_string()),
         };
         save_worker_host_config(&path, &enabled_cfg).unwrap();
         let loaded = load_worker_host_config(&path).unwrap();

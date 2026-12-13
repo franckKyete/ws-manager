@@ -194,6 +194,7 @@ impl ConfigLoader {
         let mut lifecycle_val = None;
         let mut schema_version = None;
         let mut workspace_cfg = crate::models::WorkspaceRootConfig::default();
+        let mut container_cfg: Option<crate::models::ContainerConfig> = None;
 
         if let Some(ref fp) = file_path {
             let content = fs::read_to_string(fp)?;
@@ -356,6 +357,13 @@ impl ConfigLoader {
                     workspace_cfg = crate::models::WorkspaceRootConfig::from_yaml_value(ws_val)
                         .map_err(WSError::Config)?;
                 }
+                if let Some(c_val) = map.get(serde_yaml::Value::String("container".to_string())) {
+                    container_cfg = Some(
+                        serde_yaml::from_value(c_val.clone()).map_err(|e| {
+                            WSError::Config(format!("Invalid top-level container config: {}", e))
+                        })?,
+                    );
+                }
             }
         }
 
@@ -395,6 +403,7 @@ impl ConfigLoader {
             lifecycle: lifecycle_val,
             schema_version,
             workspace: workspace_cfg,
+            container: container_cfg,
         })
     }
 
@@ -434,6 +443,7 @@ impl ConfigLoader {
         let mut lifecycle_val = None;
         let mut schema_version = None;
         let mut workspace_cfg = crate::models::WorkspaceRootConfig::default();
+        let mut container_cfg: Option<crate::models::ContainerConfig> = None;
 
         if let Some(ref fp) = file_path {
             let content = fs::read_to_string(fp)?;
@@ -618,6 +628,13 @@ impl ConfigLoader {
                 }
 
                 // 12. Workspace (additive schema v3 extension)
+                if let Some(c_val) = map.get(serde_yaml::Value::String("container".to_string())) {
+                    container_cfg = Some(
+                        serde_yaml::from_value(c_val.clone()).map_err(|e| {
+                            WSError::Config(format!("Invalid top-level container config: {}", e))
+                        })?,
+                    );
+                }
                 if let Some(ws_val) = map.get(serde_yaml::Value::String("workspace".to_string())) {
                     workspace_cfg = crate::models::WorkspaceRootConfig::from_yaml_value(ws_val)
                         .map_err(WSError::Config)?;
@@ -741,6 +758,7 @@ impl ConfigLoader {
             lifecycle: lifecycle_val,
             schema_version,
             workspace: workspace_cfg,
+            container: container_cfg,
         })
     }
 

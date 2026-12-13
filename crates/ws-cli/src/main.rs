@@ -497,12 +497,12 @@ fn main() {
                     OutputHandler::print_err(&e);
                     process::exit(1);
                 });
-                let mut ws_args = vec!["shell".to_string(), format!("@{}", ws_name)];
-                if let Some(r) = repo_name {
-                    ws_args.push(format!("%{}", r));
-                }
-                execute_remote_ws_passthrough(
-                    &manager, worker_opt, &ws_name, &ws_args, !no_sync, true,
+                execute_remote_shell(
+                    &manager,
+                    worker_opt,
+                    &ws_name,
+                    repo_name.as_deref(),
+                    no_sync,
                 )
             } else {
                 execute_open(&manager, name.as_deref(), worktree.as_deref())

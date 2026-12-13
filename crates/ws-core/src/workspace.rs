@@ -4765,6 +4765,7 @@ mod tests {
             secrets: Vec::new(),
             copy_files: Vec::new(),
             lifecycle: None,
+            container: None,
         };
 
         let yaml = serde_yaml::to_string(&repo).unwrap();

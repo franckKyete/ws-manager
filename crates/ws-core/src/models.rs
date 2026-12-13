@@ -27,6 +27,24 @@ pub fn clean_env_val(val: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContainerConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RepoConfig {
     #[serde(default, skip_serializing)]
@@ -67,6 +85,8 @@ pub struct RepoConfig {
     pub copy_files: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ContainerConfig>,
 }
 
 fn default_env_file() -> String {
@@ -109,6 +129,7 @@ impl RepoConfig {
             secrets: Vec::new(),
             copy_files: Vec::new(),
             lifecycle: None,
+            container: None,
         }
     }
 
@@ -330,6 +351,14 @@ impl RepoConfig {
             .get(serde_yaml::Value::String("lifecycle".to_string()))
             .and_then(|v| serde_json::to_value(v).ok());
 
+        let container = mapping
+            .get(serde_yaml::Value::String("container".to_string()))
+            .map(|v| {
+                serde_yaml::from_value::<ContainerConfig>(v.clone())
+                    .map_err(|e| format!("Invalid container config for repo '{}': {}", name, e))
+            })
+            .transpose()?;
+
         Ok(Self {
             name: clean_name.to_string(),
             bare: PathBuf::from(bare_str),
@@ -348,6 +377,7 @@ impl RepoConfig {
             secrets: Vec::new(),
             copy_files,
             lifecycle,
+            container,
         })
     }
 }
@@ -852,6 +882,7 @@ pub struct AppConfig {
     pub lifecycle: Option<serde_json::Value>,
     pub schema_version: Option<u32>,
     pub workspace: WorkspaceRootConfig,
+    pub container: Option<ContainerConfig>,
 }
 
 impl AppConfig {

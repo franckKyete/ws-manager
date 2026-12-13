@@ -46,6 +46,7 @@ async fn test_agent_protocol_full_sync_and_pull_preserves_remote_cache() {
             enabled_at: Some("2026-12-12T18:00:00Z".to_string()),
             allowed_root: remote_root.path().to_string_lossy().to_string(),
             ssh_port: 22,
+            container_runtime: Some("docker".to_string()),
         },
     )
     .unwrap();
@@ -344,6 +345,7 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
             enabled_at: Some("2026-12-12T18:00:00Z".to_string()),
             allowed_root: key_dir.path().to_string_lossy().to_string(),
             ssh_port,
+            container_runtime: Some("podman".to_string()),
         },
     )
     .unwrap();
@@ -351,6 +353,7 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
         .await
         .unwrap();
     assert_eq!(report.worker_name, "testbox");
+    assert_eq!(report.container_runtime, "podman");
     assert!(report.cpus >= 1);
 
     let target = ResolvedSshTarget {
@@ -405,6 +408,7 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
             enabled_at: None,
             allowed_root: key_dir.path().to_string_lossy().to_string(),
             ssh_port,
+            container_runtime: None,
         },
     )
     .unwrap();

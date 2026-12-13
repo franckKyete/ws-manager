@@ -1,14 +1,19 @@
+use std::collections::HashSet;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use comfy_table::{presets::UTF8_FULL_CONDENSED, Table};
+use comfy_table::{presets::UTF8_FULL_CONDENSED, ContentArrangement, Table};
+use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect, Select};
 use ws_core::output::OutputHandler;
+use ws_core::registry::list_registered_projects;
 use ws_core::utils::get_iso_timestamp;
 use ws_core::worker::agent::run_stdio_agent;
 use ws_core::worker::config::{
-    add_worker, check_local_sshd, detect_local_sshd_port, load_global_workers,
-    load_worker_host_config, remove_worker, save_worker_host_config, validate_worker_name,
-    worker_host_config_path, WorkerConfig, WorkerHostConfig,
+    add_worker, check_local_sshd, detect_local_container_runtime, detect_local_sshd_port,
+    load_global_workers, load_worker_host_config, remove_worker, save_worker_host_config,
+    validate_worker_name, worker_host_config_path, WorkerConfig, WorkerHostConfig,
 };
+use ws_core::worker::container::{container_name, resolve_container_spec, ResolvedContainerSpec};
 use ws_core::worker::ssh::HostKeyPolicy;
 use ws_core::worker::ssh_config::current_username;
 use ws_core::worker::sync::SyncStats;
@@ -129,6 +134,7 @@ pub fn execute_worker_action(
         WorkerAction::Enable {
             remote_root,
             ssh_port,
+            runtime,
         } => {
             let port = ssh_port.unwrap_or_else(detect_local_sshd_port);
             OutputHandler::print_info(&format!(
@@ -136,12 +142,17 @@ pub fn execute_worker_action(
                 port
             ));
             let banner = check_local_sshd(port).map_err(|e| e.to_string())?;
+            OutputHandler::print_info("Checking container runtime (docker/podman)...");
+            let detected_rt =
+                detect_local_container_runtime(runtime.as_deref()).map_err(|e| e.to_string())?;
+
             let host_cfg_path = worker_host_config_path().map_err(|e| e.to_string())?;
             let host_cfg = WorkerHostConfig {
                 enabled: true,
                 enabled_at: Some(get_iso_timestamp()),
                 allowed_root: remote_root.clone(),
                 ssh_port: port,
+                container_runtime: Some(detected_rt.clone()),
             };
             save_worker_host_config(&host_cfg_path, &host_cfg).map_err(|e| e.to_string())?;
 
@@ -154,8 +165,8 @@ pub fn execute_worker_action(
             };
 
             OutputHandler::print_success(&format!(
-                "Worker mode enabled on this machine (SSH server verified: {}).",
-                banner
+                "Worker mode enabled (SSH: {}, container runtime: {}).",
+                banner, detected_rt
             ));
             OutputHandler::print_info(&format!(
                 "Allowed root: {} (saved to {})",
@@ -188,36 +199,21 @@ pub fn execute_worker_action(
             remote_root,
             ws_bin,
             default,
-        } => {
-            validate_worker_name(&name).map_err(|e| e.to_string())?;
-            let mut cfg = WorkerConfig::new(host.clone());
-            cfg.user = user;
-            cfg.port = port;
-            cfg.identity_file = identity;
-            cfg.remote_root = remote_root;
-            cfg.ws_bin = ws_bin;
-
-            OutputHandler::print_info(&format!(
-                "Verifying SSH connection and worker opt-in for '{}' ({})...",
-                name, host
-            ));
-            let report = run_async(WorkerOrchestrator::verify_config(
-                &name,
-                &cfg,
-                HostKeyPolicy::default(),
-            ))?;
-
-            let path = add_worker(&name, cfg, default).map_err(|e| e.to_string())?;
-            OutputHandler::print_success(&format!(
-                "Registered worker '{}' ({}, ws {}, {}c) in {}",
-                name,
-                report.hostname,
-                report.ws_version,
-                report.cpus,
-                path.display()
-            ));
-            Ok(())
-        }
+            yes,
+            no_warm,
+        } => execute_worker_add_interactive(
+            manager,
+            &name,
+            &host,
+            user,
+            port,
+            identity,
+            remote_root,
+            ws_bin,
+            default,
+            yes,
+            no_warm,
+        ),
         WorkerAction::List => execute_worker_list(),
         WorkerAction::Remove { name } => {
             let removed = remove_worker(&name).map_err(|e| e.to_string())?;
@@ -474,6 +470,7 @@ fn execute_worker_status(manager: &WorkspaceManager, name: Option<&str>) -> Resu
         "Host",
         "Status",
         "Remote ws",
+        "Runtime",
         "CPU / Load",
         "RAM Free",
         "Disk Free",
@@ -483,17 +480,23 @@ fn execute_worker_status(manager: &WorkspaceManager, name: Option<&str>) -> Resu
         let orch = match WorkerOrchestrator::from_project(&manager.config.project_root, Some(&w_name)) {
             Ok(o) => o,
             Err(e) => {
-                table.add_row(vec![w_name, "-".into(), format!("error: {}", e), "-".into(), "-".into(), "-".into(), "-".into()]);
+                table.add_row(vec![w_name, "-".into(), format!("error: {}", e), "-".into(), "-".into(), "-".into(), "-".into(), "-".into()]);
                 continue;
             }
         };
         match run_async(orch.status()) {
             Ok(st) => {
+                let rt_display = if st.container_runtime.is_empty() {
+                    "none".to_string()
+                } else {
+                    st.container_runtime
+                };
                 table.add_row(vec![
                     st.worker_name,
                     format!("{} ({})", st.host, st.hostname),
                     "online".to_string(),
                     st.ws_version,
+                    rt_display,
                     format!("{}c ({})", st.cpus, st.load_avg),
                     format!("{} MB", st.mem_free_mb),
                     format!("{} GB", st.disk_free_gb),
@@ -504,6 +507,7 @@ fn execute_worker_status(manager: &WorkspaceManager, name: Option<&str>) -> Resu
                     w_name,
                     orch.resolved.config.host,
                     format!("offline: {}", e),
+                    "-".to_string(),
                     "-".to_string(),
                     "-".to_string(),
                     "-".to_string(),
@@ -530,9 +534,21 @@ pub fn execute_remote_exec(
 ) -> Result<(), String> {
     let orch = WorkerOrchestrator::from_project(&manager.config.project_root, worker_name)
         .map_err(|e| e.to_string())?;
+    let (meta, _) = manager
+        .get_workspace_info(ws_name)
+        .map_err(|e| e.to_string())?;
+
+    let target_repos: Vec<String> = if all || repos.map(|r| r.is_empty()).unwrap_or(true) {
+        let mut names: Vec<String> = meta.repositories.keys().cloned().collect();
+        names.sort();
+        names
+    } else {
+        repos.unwrap_or(&[]).to_vec()
+    };
 
     let exit_code = run_async(async {
         let session = orch.connect().await?;
+        let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
         let remote_project_dir = if no_sync {
             orch.ensure_remote_workspace_with_session(&session, manager, ws_name, false)
                 .await?
@@ -544,22 +560,56 @@ pub fn execute_remote_exec(
             dir
         };
 
-        let mut ws_args = vec!["exec".to_string(), format!("@{}", ws_name)];
-        if all {
-            ws_args.push("--all".to_string());
-        } else if let Some(r_list) = repos {
-            for r in r_list {
-                ws_args.push(format!("%{}", r));
+        let mut last_nonzero = 0i32;
+        for repo_name in &target_repos {
+            let repo_state = match meta.repositories.get(repo_name) {
+                Some(s) => s,
+                None => continue,
+            };
+            let (cname, _spec) = orch
+                .ensure_repo_container_with_session(
+                    &session,
+                    manager,
+                    ws_name,
+                    repo_name,
+                    &runtime,
+                    &worker_os,
+                    &remote_project_dir,
+                )
+                .await?;
+            let remote_repo_dir = format!(
+                "{}/workspaces/{}/{}",
+                remote_project_dir, ws_name, repo_state.path
+            );
+            if target_repos.len() > 1 {
+                OutputHandler::print_info(&format!(
+                    "[{} / %{}] Running in container '{}'...",
+                    orch.resolved.name, repo_name, cname
+                ));
+            }
+            let rc = orch
+                .exec_in_repo_container_with_session(
+                    &session,
+                    &runtime,
+                    &cname,
+                    &remote_repo_dir,
+                    ws_name,
+                    repo_name,
+                    command,
+                    true,
+                )
+                .await?;
+            if rc != 0 {
+                last_nonzero = rc;
             }
         }
-        ws_args.push("--".to_string());
-        ws_args.extend(command.iter().cloned());
-
-        let cmd = orch.build_remote_ws_cmd(&remote_project_dir, &ws_args);
-        let rc = session.exec_streaming(&cmd, true).await?;
 
         if !pull_paths.is_empty() {
-            let target_repo = repos.and_then(|r| if r.len() == 1 { Some(r[0].as_str()) } else { None });
+            let target_repo = if target_repos.len() == 1 {
+                Some(target_repos[0].as_str())
+            } else {
+                None
+            };
             let (count, bytes, missing) = orch
                 .pull_artifacts_with_session(&session, manager, ws_name, target_repo, pull_paths)
                 .await?;
@@ -580,6 +630,84 @@ pub fn execute_remote_exec(
             }
         }
 
+        session.close().await;
+        Ok(last_nonzero)
+    })?;
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
+}
+
+pub fn execute_remote_shell(
+    manager: &WorkspaceManager,
+    worker_name: Option<&str>,
+    ws_name: &str,
+    repo_name: Option<&str>,
+    no_sync: bool,
+) -> Result<(), String> {
+    let orch = WorkerOrchestrator::from_project(&manager.config.project_root, worker_name)
+        .map_err(|e| e.to_string())?;
+    let (meta, _) = manager
+        .get_workspace_info(ws_name)
+        .map_err(|e| e.to_string())?;
+
+    let target_repo = match repo_name {
+        Some(r) => r.to_string(),
+        None => meta
+            .repositories
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| format!("Workspace '@{}' has no repositories.", ws_name))?,
+    };
+    let repo_state = meta.repositories.get(&target_repo).ok_or_else(|| {
+        format!(
+            "Repository '%{}' is not in workspace '@{}'.",
+            target_repo, ws_name
+        )
+    })?;
+
+    let exit_code = run_async(async {
+        let session = orch.connect().await?;
+        let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
+        let remote_project_dir = if no_sync {
+            orch.ensure_remote_workspace_with_session(&session, manager, ws_name, false)
+                .await?
+        } else {
+            let (dir, stats, elapsed) = orch
+                .sync_workspace_with_session(&session, manager, ws_name, None, false)
+                .await?;
+            OutputHandler::print_info(&format_sync_summary(&orch.resolved.name, &stats, elapsed));
+            dir
+        };
+        let (cname, _) = orch
+            .ensure_repo_container_with_session(
+                &session,
+                manager,
+                ws_name,
+                &target_repo,
+                &runtime,
+                &worker_os,
+                &remote_project_dir,
+            )
+            .await?;
+        let remote_workdir = if repo_name.is_some() {
+            format!("{}/workspaces/{}/{}", remote_project_dir, ws_name, repo_state.path)
+        } else {
+            format!("{}/workspaces/{}", remote_project_dir, ws_name)
+        };
+        let rc = orch
+            .shell_in_repo_container_with_session(
+                &session,
+                &runtime,
+                &cname,
+                &remote_workdir,
+                ws_name,
+                &target_repo,
+            )
+            .await?;
         session.close().await;
         Ok(rc)
     })?;
@@ -768,4 +896,504 @@ pub fn cleanup_workspace_workers_on_end(manager: &WorkspaceManager, ws_name: &st
             Err(_) => {}
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmupMode {
+    None,
+    ImagesOnly,
+    Full,
+}
+
+struct DiscoveredProject {
+    name: String,
+    root: PathBuf,
+    app_config: ws_core::models::AppConfig,
+    active_workspaces: Vec<String>,
+    repo_specs: Vec<(String, ResolvedContainerSpec)>,
+    is_current: bool,
+}
+
+fn discover_warmable_projects(current_manager: &WorkspaceManager) -> Vec<DiscoveredProject> {
+    let mut paths: Vec<PathBuf> = list_registered_projects(None, true);
+    let current_root = current_manager
+        .config
+        .project_root
+        .canonicalize()
+        .unwrap_or_else(|_| current_manager.config.project_root.clone());
+
+    if current_manager.config.config_file_path.is_some()
+        && !paths
+            .iter()
+            .any(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == current_root)
+    {
+        paths.insert(0, current_root.clone());
+    }
+
+    let mut out = Vec::new();
+    for root in paths {
+        let cfg_file = root.join("ws-project.yml");
+        if !cfg_file.is_file() {
+            continue;
+        }
+        let app_config = match ws_core::ConfigLoader::load_config(Some(&cfg_file), None, true) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if app_config.repositories.is_empty() {
+            continue;
+        }
+        let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let is_current = canon == current_root;
+        let proj_name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ws-project")
+            .to_string();
+
+        let mut active_workspaces = Vec::new();
+        if app_config.workspaces_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&app_config.workspaces_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && (p.join("workspace.yml").is_file() || p.join("workspace.yaml").is_file())
+                    {
+                        if let Some(ws_n) = p.file_name().and_then(|n| n.to_str()) {
+                            active_workspaces.push(ws_n.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        active_workspaces.sort();
+
+        let mut repo_names: Vec<String> = app_config.repositories.keys().cloned().collect();
+        repo_names.sort();
+        let mut repo_specs = Vec::new();
+        for r_name in repo_names {
+            let repo_cfg = &app_config.repositories[&r_name];
+            // Find an existing checkout directory for toolchain manifest auto-detection
+            let sample_checkout = active_workspaces.iter().find_map(|ws_n| {
+                let candidate = app_config.workspaces_dir.join(ws_n).join(&repo_cfg.checkout);
+                if candidate.is_dir() {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            });
+            if let Ok(spec) = resolve_container_spec(
+                &root,
+                app_config.container.as_ref(),
+                repo_cfg.container.as_ref(),
+                sample_checkout.as_deref(),
+            ) {
+                repo_specs.push((r_name, spec));
+            }
+        }
+
+        out.push(DiscoveredProject {
+            name: proj_name,
+            root,
+            app_config,
+            active_workspaces,
+            repo_specs,
+            is_current,
+        });
+    }
+    out
+}
+
+fn execute_worker_add_interactive(
+    manager: &WorkspaceManager,
+    name: &str,
+    host: &str,
+    user: Option<String>,
+    port: Option<u16>,
+    identity: Option<String>,
+    remote_root: String,
+    ws_bin: String,
+    default: bool,
+    yes: bool,
+    no_warm: bool,
+) -> Result<(), String> {
+    validate_worker_name(name).map_err(|e| e.to_string())?;
+    let mut cfg = WorkerConfig::new(host.to_string());
+    cfg.user = user;
+    cfg.port = port;
+    cfg.identity_file = identity;
+    cfg.remote_root = remote_root;
+    cfg.ws_bin = ws_bin;
+
+    OutputHandler::print_info(&format!(
+        "Verifying SSH connection, worker opt-in, and container runtime for '{}' ({})...",
+        name, host
+    ));
+    let report = run_async(WorkerOrchestrator::verify_config(
+        name,
+        &cfg,
+        HostKeyPolicy::default(),
+    ))?;
+
+    if report.container_runtime.trim().is_empty() {
+        return Err(format!(
+            "Worker '{}' has no container runtime (docker/podman) enabled. Run 'ws worker enable' on the worker first.",
+            name
+        ));
+    }
+
+    OutputHandler::print_success(&format!(
+        "Verified '{}' ({}, ws {}, runtime: {}, {}c).",
+        name, report.hostname, report.ws_version, report.container_runtime, report.cpus
+    ));
+
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let theme = ColorfulTheme::default();
+    let discovered = if no_warm {
+        Vec::new()
+    } else {
+        discover_warmable_projects(manager)
+    };
+
+    let mut selected_indices: Vec<usize> = Vec::new();
+    let mut warmup_mode = WarmupMode::None;
+
+    if !no_warm && !discovered.is_empty() {
+        if interactive && !yes {
+            println!();
+            let labels: Vec<String> = discovered
+                .iter()
+                .map(|p| {
+                    let ws_summary = if p.active_workspaces.is_empty() {
+                        "no active workspaces".to_string()
+                    } else {
+                        p.active_workspaces
+                            .iter()
+                            .map(|w| format!("@{}", w))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    let cur = if p.is_current { " [current]" } else { "" };
+                    format!("{}{} ({})", p.name, cur, ws_summary)
+                })
+                .collect();
+            let defaults: Vec<bool> = discovered.iter().map(|p| p.is_current).collect();
+
+            selected_indices = MultiSelect::with_theme(&theme)
+                .with_prompt(format!("Projects to warm on '{}' (Space to toggle)", name))
+                .items(&labels)
+                .defaults(&defaults)
+                .interact()
+                .map_err(|e| format!("Prompt cancelled: {}", e))?;
+
+            if !selected_indices.is_empty() {
+                println!();
+                let mode_choice = Select::with_theme(&theme)
+                    .with_prompt("Warm-up mode")
+                    .items(&[
+                        "Images only  (pull/build images; bootstrap workspaces on first use)",
+                        "Full warm-up (bootstrap projects, sync workspaces & start containers)",
+                    ])
+                    .default(0)
+                    .interact()
+                    .map_err(|e| format!("Prompt cancelled: {}", e))?;
+                warmup_mode = if mode_choice == 0 {
+                    WarmupMode::ImagesOnly
+                } else {
+                    WarmupMode::Full
+                };
+            }
+        } else if yes {
+            // Non-interactive --yes: warm images only for current project if present
+            for (idx, p) in discovered.iter().enumerate() {
+                if p.is_current {
+                    selected_indices.push(idx);
+                }
+            }
+            if !selected_indices.is_empty() {
+                warmup_mode = WarmupMode::ImagesOnly;
+            }
+        }
+    }
+
+    // Print structured table summary of everything that will be created/downloaded
+    println!();
+    OutputHandler::print_info("Planned Worker Registration:");
+    let mut reg_table = Table::new();
+    reg_table
+        .load_preset(UTF8_FULL_CONDENSED)
+        .set_content_arrangement(ContentArrangement::Dynamic);
+    reg_table.set_header(vec!["Worker", "Host", "Runtime", "Remote Root", "Default"]);
+    reg_table.add_row(vec![
+        name,
+        cfg.host.as_str(),
+        report.container_runtime.as_str(),
+        cfg.remote_root.as_str(),
+        if default { "yes" } else { "no" },
+    ]);
+    println!("{reg_table}");
+
+    if warmup_mode != WarmupMode::None && !selected_indices.is_empty() {
+        // Group repos by unique image tag for a clean summary table
+        let mut image_rows: Vec<(ResolvedContainerSpec, Vec<String>)> = Vec::new();
+        for &idx in &selected_indices {
+            let proj = &discovered[idx];
+            for (r_name, spec) in &proj.repo_specs {
+                let repo_ref = format!("{}/%{}", proj.name, r_name);
+                if let Some(existing) = image_rows
+                    .iter_mut()
+                    .find(|(s, _)| s.image_tag == spec.image_tag)
+                {
+                    existing.1.push(repo_ref);
+                } else {
+                    image_rows.push((spec.clone(), vec![repo_ref]));
+                }
+            }
+        }
+
+        if !image_rows.is_empty() {
+            println!();
+            OutputHandler::print_info("Checking image sizes on worker...");
+            let probe_orch = WorkerOrchestrator::with_resolved(
+                ws_core::worker::config::ResolvedWorker {
+                    name: name.to_string(),
+                    config: cfg.clone(),
+                    project_name: String::new(),
+                    sync: ws_core::worker::config::WorkerSyncConfig::default(),
+                },
+                HostKeyPolicy::default(),
+            );
+            let specs_to_probe: Vec<ResolvedContainerSpec> =
+                image_rows.iter().map(|(s, _)| s.clone()).collect();
+            let probed_sizes = run_async(async {
+                let session = probe_orch.connect().await?;
+                let mut results = Vec::with_capacity(specs_to_probe.len());
+                for sp in &specs_to_probe {
+                    let est = probe_orch
+                        .probe_image_size_with_session(
+                            &session,
+                            &report.container_runtime,
+                            &report.arch,
+                            sp,
+                        )
+                        .await;
+                    results.push(est);
+                }
+                session.close().await;
+                Ok(results)
+            })
+            .unwrap_or_else(|_| {
+                specs_to_probe
+                    .iter()
+                    .map(|sp| ws_core::worker::container::ImageSizeEstimate::Heuristic {
+                        est_mb: ws_core::worker::container::estimate_base_image_mb(&sp.base_image)
+                            + ws_core::worker::container::estimate_packages_mb(&sp.packages),
+                    })
+                    .collect()
+            });
+
+            println!();
+            OutputHandler::print_info("Container Images to Pull / Build:");
+            let mut img_table = Table::new();
+            img_table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic);
+            img_table.set_header(vec![
+                "Image Tag",
+                "Base Image",
+                "Est. Size",
+                "Packages",
+                "Source",
+                "Repos",
+            ]);
+            let mut total_dl_mb: u64 = 0;
+            for ((spec, repos), size_est) in image_rows.iter().zip(probed_sizes.iter()) {
+                total_dl_mb += size_est.estimated_download_mb();
+                let pkgs = if spec.packages.is_empty() {
+                    "-".to_string()
+                } else {
+                    spec.packages.join(", ")
+                };
+                img_table.add_row(vec![
+                    spec.image_tag.clone(),
+                    spec.base_image.clone(),
+                    size_est.display(),
+                    pkgs,
+                    spec.source.clone(),
+                    repos.join(", "),
+                ]);
+            }
+            println!("{img_table}");
+            if total_dl_mb == 0 {
+                println!("  Total estimated download: 0 MB (all images already cached on worker)");
+            } else {
+                println!(
+                    "  Total estimated download: ~{} MB across {} image(s)",
+                    total_dl_mb,
+                    image_rows.len()
+                );
+            }
+        }
+
+        if warmup_mode == WarmupMode::Full {
+            println!();
+            OutputHandler::print_info("Projects & Warm Containers to Create:");
+            let mut full_table = Table::new();
+            full_table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic);
+            full_table.set_header(vec!["Project", "Workspaces", "Containers"]);
+            for &idx in &selected_indices {
+                let proj = &discovered[idx];
+                let ws_list = if proj.active_workspaces.is_empty() {
+                    "-".to_string()
+                } else {
+                    proj.active_workspaces
+                        .iter()
+                        .map(|w| format!("@{}", w))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut cnames = Vec::new();
+                for ws_n in &proj.active_workspaces {
+                    for (r_name, spec) in &proj.repo_specs {
+                        let cname = container_name(
+                            &proj.name,
+                            ws_n,
+                            if spec.workspace_scoped {
+                                None
+                            } else {
+                                Some(r_name.as_str())
+                            },
+                        );
+                        if !cnames.contains(&cname) {
+                            cnames.push(cname);
+                        }
+                    }
+                }
+                let c_list = if cnames.is_empty() {
+                    "-".to_string()
+                } else {
+                    cnames.join(", ")
+                };
+                full_table.add_row(vec![proj.name.clone(), ws_list, c_list]);
+            }
+            println!("{full_table}");
+        }
+    }
+
+    println!();
+
+    if interactive && !yes {
+        let proceed = Confirm::with_theme(&theme)
+            .with_prompt("Proceed?")
+            .default(true)
+            .interact()
+            .map_err(|e| format!("Prompt cancelled: {}", e))?;
+        if !proceed {
+            println!();
+            OutputHandler::print_info("Cancelled. Worker was not registered.");
+            return Ok(());
+        }
+        println!();
+    }
+
+    // Persist worker immediately now that SSH + opt-in + runtime are verified and user confirmed
+    let path = add_worker(name, cfg, default).map_err(|e| e.to_string())?;
+    OutputHandler::print_success(&format!(
+        "Registered worker '{}' ({}, ws {}, runtime: {}, {}c) in {}",
+        name,
+        report.hostname,
+        report.ws_version,
+        report.container_runtime,
+        report.cpus,
+        path.display()
+    ));
+
+    if warmup_mode == WarmupMode::None || selected_indices.is_empty() {
+        return Ok(());
+    }
+
+    // Execute warm-up steps (warn on partial failures without losing registration)
+    let mut warmed_images: HashSet<String> = HashSet::new();
+    for &idx in &selected_indices {
+        let proj = &discovered[idx];
+        let proj_mgr = WorkspaceManager::new(proj.app_config.clone(), None);
+        let orch = match WorkerOrchestrator::from_project(&proj.root, Some(name)) {
+            Ok(o) => o,
+            Err(e) => {
+                println!();
+                OutputHandler::print_warning(&format!(
+                    "Skipping warm-up for '{}': {}",
+                    proj.name, e
+                ));
+                continue;
+            }
+        };
+
+        let warm_res = run_async(async {
+            let session = orch.connect().await?;
+            let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
+
+            // Build/pull each unique container image
+            for (r_name, spec) in &proj.repo_specs {
+                if !warmed_images.insert(spec.image_tag.clone()) {
+                    continue;
+                }
+                println!();
+                OutputHandler::print_info(&format!(
+                    "Warming image {} ({}) for {}/%{} on '{}'...",
+                    spec.image_tag, spec.base_image, proj.name, r_name, name
+                ));
+                orch.warm_image_with_session(&session, &runtime, spec)
+                    .await?;
+            }
+
+            if warmup_mode == WarmupMode::Full {
+                for ws_n in &proj.active_workspaces {
+                    println!();
+                    OutputHandler::print_info(&format!(
+                        "Syncing {}/@{} and starting warm container(s) on '{}'...",
+                        proj.name, ws_n, name
+                    ));
+                    let (remote_project_dir, _, _) = orch
+                        .sync_workspace_with_session(&session, &proj_mgr, ws_n, None, false)
+                        .await?;
+                    if let Ok((meta, _)) = proj_mgr.get_workspace_info(ws_n) {
+                        for r_name in meta.repositories.keys() {
+                            let _ = orch
+                                .ensure_repo_container_with_session(
+                                    &session,
+                                    &proj_mgr,
+                                    ws_n,
+                                    r_name,
+                                    &runtime,
+                                    &worker_os,
+                                    &remote_project_dir,
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+
+            session.close().await;
+            Ok(())
+        });
+
+        println!();
+        if let Err(e) = warm_res {
+            OutputHandler::print_warning(&format!(
+                "Warm-up for '{}' encountered an error (worker '{}' remains registered): {}",
+                proj.name, name, e
+            ));
+        } else {
+            OutputHandler::print_success(&format!(
+                "Warmed '{}' on worker '{}'.",
+                proj.name, name
+            ));
+        }
+    }
+
+    Ok(())
 }
