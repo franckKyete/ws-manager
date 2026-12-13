@@ -19,6 +19,7 @@ pub mod rollback;
 pub mod systemd;
 pub mod utils;
 pub mod watcher;
+pub mod worker;
 pub mod workspace;
 
 pub use config::ConfigLoader;

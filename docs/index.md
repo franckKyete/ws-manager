@@ -17,6 +17,7 @@ for polyrepo development.
 | [**🖥️ Multiplexers & Runtime**](multiplexers-and-runtime.md) | Operating the Interactive TUI, Tmux vertical panes, Zellij split grid, Background Daemon, and **Zero-Downtime Presentation Switching**.    |
 | [**🌲 Worktree & Git Management**](worktree-management.md)   | Worktree lifecycles, branch coordination, tracked file locking (`ws repo lock`), and safe multi-repo push/pull.                            |
 | [**☁️ wshub & Replication**](hub-and-replication.md)         | Centralized project registry, Zero-Git vault secrets, envelope encryption, and cross-machine session resumption.                           |
+| [**🚀 Remote SSH Workers**](workers.md)                      | Offload heavy builds, tests, shells, and services to LAN/cloud workers over native Rust SSH with fast delta sync and port forwarding.      |
 | [**🩺 Troubleshooting & Diagnostics**](troubleshooting.md)   | Diagnostic workflows with `ws doctor`, socket debugging, rollback recovery, and common resolutions.                                        |
 
 ---

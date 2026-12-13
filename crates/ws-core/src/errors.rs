@@ -65,6 +65,12 @@ pub enum WSError {
         details: Option<serde_json::Value>,
     },
 
+    #[error("Worker error: {0}")]
+    Worker(String),
+
+    #[error("SSH error: {0}")]
+    Ssh(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

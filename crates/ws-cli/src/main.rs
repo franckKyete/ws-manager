@@ -32,7 +32,8 @@ use commands::repo::*;
 use commands::service::*;
 use commands::setup::*;
 use commands::status::*;
-use helpers::normalize_cli_args;
+use commands::worker::*;
+use helpers::{normalize_cli_args, resolve_ws_and_repo_args};
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -79,7 +80,21 @@ fn main() {
             }
             return;
         }
+        Commands::InternalWorkerAgent => {
+            if let Err(e) = execute_internal_worker_agent() {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+            return;
+        }
         _ => {}
+    }
+    if let Commands::InternalWorkerDaemon(args) = command {
+        if let Err(e) = execute_internal_worker_daemon(args.action) {
+            eprintln!("{}", e);
+            process::exit(1);
+        }
+        return;
     }
 
     // 2. Handle migration without requiring an already-migrated/loadable config.
@@ -137,6 +152,7 @@ fn main() {
             | Commands::Daemon { .. }
             | Commands::Service { .. }
             | Commands::Activity(_)
+            | Commands::Worker(_)
     );
 
     let app_config = match ConfigLoader::load_config(
@@ -167,7 +183,23 @@ fn main() {
             args.yes,
         ),
         Commands::List => execute_list(&manager),
-        Commands::Info { name } => execute_info(&manager, name.as_deref()),
+        Commands::Info {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                let (ws_name, _, _) =
+                    resolve_ws_and_repo_args(&manager, name.as_deref(), None, None, true, false)
+                        .unwrap_or_else(|e| {
+                            OutputHandler::print_err(&e);
+                            process::exit(1);
+                        });
+                execute_remote_info(&manager, worker_opt, &ws_name)
+            } else {
+                execute_info(&manager, name.as_deref())
+            }
+        }
         Commands::Focus { name } => execute_focus(&manager, name.as_deref()),
         Commands::End(args) => execute_end(
             &manager,
@@ -184,6 +216,10 @@ fn main() {
             args.name.as_deref(),
             &args.repos,
             args.all,
+            args.worker.as_deref(),
+            args.remote,
+            args.no_sync,
+            &args.pull,
             &args.command,
         ),
         Commands::Push(args) => execute_push(
@@ -253,19 +289,55 @@ fn main() {
                 mode = Some("attach".to_string());
             }
 
-            execute_start(
-                &mut manager,
-                args.name.as_deref(),
-                Some(&args.repos),
-                args.all,
-                args.repos_flag.as_deref(),
-                mode.as_deref(),
-                args.attach.as_deref(),
-                args.daemon,
-                args.switch,
-                args.interface.as_deref(),
-                args.lan_ip.as_deref(),
-            )
+            if let Some(worker_opt) = resolve_worker_flag(args.worker.as_deref(), args.remote) {
+                let (ws_name, _, resolved_repos) = resolve_ws_and_repo_args(
+                    &manager,
+                    args.name.as_deref(),
+                    None,
+                    Some(&args.repos),
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut start_args = vec!["start".to_string(), format!("@{}", ws_name)];
+                if args.all {
+                    start_args.push("--all".to_string());
+                } else {
+                    for r in &resolved_repos {
+                        start_args.push(format!("%{}", r));
+                    }
+                    if let Some(ref rf) = args.repos_flag {
+                        start_args.push("--repos".to_string());
+                        start_args.push(rf.clone());
+                    }
+                }
+                execute_remote_start(
+                    &manager,
+                    worker_opt,
+                    &ws_name,
+                    &start_args,
+                    args.daemon,
+                    args.no_sync,
+                    mode.as_deref(),
+                )
+            } else {
+                execute_start(
+                    &mut manager,
+                    args.name.as_deref(),
+                    Some(&args.repos),
+                    args.all,
+                    args.repos_flag.as_deref(),
+                    mode.as_deref(),
+                    args.attach.as_deref(),
+                    args.daemon,
+                    args.switch,
+                    args.interface.as_deref(),
+                    args.lan_ip.as_deref(),
+                )
+            }
         }
         Commands::Attach(args) => {
             let mut mode = args.mode;
@@ -275,31 +347,166 @@ fn main() {
                 mode = Some("tmux".to_string());
             }
 
-            execute_attach(
-                &manager,
-                args.name.as_deref(),
-                args.repo.as_deref(),
-                args.all,
-                mode.as_deref(),
-                args.switch,
-            )
+            if let Some(worker_opt) = resolve_worker_flag(args.worker.as_deref(), args.remote) {
+                let (ws_name, repo_name, _) = resolve_ws_and_repo_args(
+                    &manager,
+                    args.name.as_deref(),
+                    args.repo.as_deref(),
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["attach".to_string(), format!("@{}", ws_name)];
+                if let Some(r) = repo_name {
+                    ws_args.push(format!("%{}", r));
+                }
+                if args.all {
+                    ws_args.push("--all".to_string());
+                }
+                if args.switch {
+                    ws_args.push("--switch".to_string());
+                }
+                if let Some(m) = mode {
+                    ws_args.push("--mode".to_string());
+                    ws_args.push(m);
+                }
+                execute_remote_ws_passthrough(&manager, worker_opt, &ws_name, &ws_args, false, true)
+            } else {
+                execute_attach(
+                    &manager,
+                    args.name.as_deref(),
+                    args.repo.as_deref(),
+                    args.all,
+                    mode.as_deref(),
+                    args.switch,
+                )
+            }
         }
-        Commands::Stop { name } => execute_stop(&manager, name.as_deref()),
-        Commands::Restart { name, repos } => {
-            execute_restart(&mut manager, name.as_deref(), None, Some(&repos))
+        Commands::Stop {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                let (ws_name, _, _) =
+                    resolve_ws_and_repo_args(&manager, name.as_deref(), None, None, true, false)
+                        .unwrap_or_else(|e| {
+                            OutputHandler::print_err(&e);
+                            process::exit(1);
+                        });
+                execute_remote_stop(&manager, worker_opt, &ws_name)
+            } else {
+                execute_stop(&manager, name.as_deref())
+            }
         }
-        Commands::Logs(args) => execute_logs(
-            &manager,
-            args.name.as_deref(),
-            args.repo.as_deref(),
-            args.follow,
-            args.lines,
-        ),
+        Commands::Restart {
+            name,
+            repos,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                let (ws_name, _, resolved_repos) = resolve_ws_and_repo_args(
+                    &manager,
+                    name.as_deref(),
+                    None,
+                    Some(&repos),
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["restart".to_string(), format!("@{}", ws_name)];
+                for r in resolved_repos {
+                    ws_args.push(format!("%{}", r));
+                }
+                execute_remote_ws_passthrough(
+                    &manager, worker_opt, &ws_name, &ws_args, false, false,
+                )
+            } else {
+                execute_restart(&mut manager, name.as_deref(), None, Some(&repos))
+            }
+        }
+        Commands::Logs(args) => {
+            if let Some(worker_opt) = resolve_worker_flag(args.worker.as_deref(), args.remote) {
+                let (ws_name, repo_name, _) = resolve_ws_and_repo_args(
+                    &manager,
+                    args.name.as_deref(),
+                    args.repo.as_deref(),
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["logs".to_string(), format!("@{}", ws_name)];
+                if let Some(r) = repo_name {
+                    ws_args.push(format!("%{}", r));
+                }
+                if args.follow {
+                    ws_args.push("-f".to_string());
+                }
+                ws_args.push("-n".to_string());
+                ws_args.push(args.lines.to_string());
+                execute_remote_ws_passthrough(
+                    &manager,
+                    worker_opt,
+                    &ws_name,
+                    &ws_args,
+                    false,
+                    args.follow,
+                )
+            } else {
+                execute_logs(
+                    &manager,
+                    args.name.as_deref(),
+                    args.repo.as_deref(),
+                    args.follow,
+                    args.lines,
+                )
+            }
+        }
         Commands::Bridge { name, repo } => {
             execute_bridge(&manager, name.as_deref(), repo.as_deref())
         }
-        Commands::Shell { name, worktree } => {
-            execute_open(&manager, name.as_deref(), worktree.as_deref())
+        Commands::Shell {
+            name,
+            worktree,
+            worker,
+            remote,
+            no_sync,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                let (ws_name, repo_name, _) = resolve_ws_and_repo_args(
+                    &manager,
+                    name.as_deref(),
+                    worktree.as_deref(),
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["shell".to_string(), format!("@{}", ws_name)];
+                if let Some(r) = repo_name {
+                    ws_args.push(format!("%{}", r));
+                }
+                execute_remote_ws_passthrough(
+                    &manager, worker_opt, &ws_name, &ws_args, !no_sync, true,
+                )
+            } else {
+                execute_open(&manager, name.as_deref(), worktree.as_deref())
+            }
         }
         Commands::Env(args) => execute_env(
             &mut manager,
@@ -309,18 +516,99 @@ fn main() {
             args.interface.as_deref(),
             args.lan_ip.as_deref(),
         ),
-        Commands::Setup(args) => execute_setup(
-            &mut manager,
-            args.name.as_deref(),
-            &args.repos,
-            args.all,
-            args.dry_run,
-            args.skip_scripts,
-            cli.verbose,
-            args.interface.as_deref(),
-            args.lan_ip.as_deref(),
-        ),
-        Commands::Lifecycle(args) => execute_lifecycle(&mut manager, &args),
+        Commands::Setup(args) => {
+            if let Some(worker_opt) = resolve_worker_flag(args.worker.as_deref(), args.remote) {
+                let (ws_name, _, resolved_repos) = resolve_ws_and_repo_args(
+                    &manager,
+                    args.name.as_deref(),
+                    None,
+                    Some(&args.repos),
+                    true,
+                    false,
+                )
+                .unwrap_or_else(|e| {
+                    OutputHandler::print_err(&e);
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["setup".to_string(), format!("@{}", ws_name)];
+                if args.all {
+                    ws_args.push("--all".to_string());
+                } else {
+                    for r in resolved_repos {
+                        ws_args.push(format!("%{}", r));
+                    }
+                }
+                if args.dry_run {
+                    ws_args.push("--dry-run".to_string());
+                }
+                if args.skip_scripts {
+                    ws_args.push("--skip-scripts".to_string());
+                }
+                execute_remote_ws_passthrough(
+                    &manager,
+                    worker_opt,
+                    &ws_name,
+                    &ws_args,
+                    !args.no_sync,
+                    true,
+                )
+            } else {
+                execute_setup(
+                    &mut manager,
+                    args.name.as_deref(),
+                    &args.repos,
+                    args.all,
+                    args.dry_run,
+                    args.skip_scripts,
+                    cli.verbose,
+                    args.interface.as_deref(),
+                    args.lan_ip.as_deref(),
+                )
+            }
+        }
+        Commands::Lifecycle(args) => {
+            if let Some(worker_opt) = resolve_worker_flag(args.worker.as_deref(), args.remote) {
+                let explicit_ws = args
+                    .raw
+                    .first()
+                    .and_then(|t| t.strip_prefix('@'))
+                    .map(|s| s.to_string());
+                let (detected_ws, _) = manager.detect_context(None);
+                let ws_name = explicit_ws.or(detected_ws).unwrap_or_else(|| {
+                    OutputHandler::print_err(
+                        "Workspace name (@<name>) required for remote 'ws lifecycle'.",
+                    );
+                    process::exit(1);
+                });
+                let mut ws_args = vec!["lifecycle".to_string()];
+                if !args.raw.first().is_some_and(|t| t.starts_with('@')) {
+                    ws_args.push(format!("@{}", ws_name));
+                }
+                ws_args.extend(args.raw.iter().cloned());
+                if args.all {
+                    ws_args.push("--all".to_string());
+                }
+                if args.force {
+                    ws_args.push("--force".to_string());
+                }
+                if args.dry_run {
+                    ws_args.push("--dry-run".to_string());
+                }
+                if args.skip_configure {
+                    ws_args.push("--skip-configure".to_string());
+                }
+                execute_remote_ws_passthrough(
+                    &manager,
+                    worker_opt,
+                    &ws_name,
+                    &ws_args,
+                    !args.no_sync,
+                    true,
+                )
+            } else {
+                execute_lifecycle(&mut manager, &args)
+            }
+        }
         Commands::Project(args) => match args.action {
             Some(ProjectAction::Init { urls, yes }) => execute_init(&mut manager, &urls, yes),
             Some(ProjectAction::Add { url, yes }) => execute_add(&mut manager, &url, yes),
@@ -471,9 +759,13 @@ fn main() {
             }
         },
         Commands::Activity(args) => execute_activity(args.action),
+        Commands::Worker(args) => execute_worker_action(&manager, args.action),
         Commands::Daemon { tick, action: _ } => execute_daemon(Some(tick)),
         Commands::Service { action } => dispatch_service_action(action),
-        Commands::Completion { .. } | Commands::InternalComplete { .. } => unreachable!(),
+        Commands::Completion { .. }
+        | Commands::InternalComplete { .. }
+        | Commands::InternalWorkerAgent
+        | Commands::InternalWorkerDaemon(_) => unreachable!(),
     };
 
     if let Err(err) = result {

@@ -1,3 +1,4 @@
+use crate::commands::worker::cleanup_workspace_workers_on_end;
 use crate::helpers::resolve_ws_and_repo_args;
 use ws_core::WorkspaceManager;
 
@@ -11,6 +12,7 @@ pub fn execute_end(
     no_tmux: bool,
 ) -> Result<(), String> {
     let (ws_name, _, _) = resolve_ws_and_repo_args(manager, name, None, None, true, false)?;
+    cleanup_workspace_workers_on_end(manager, &ws_name);
     manager
         .end_workspace(
             &ws_name,

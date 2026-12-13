@@ -52,6 +52,9 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "service",
     "activity",
     "lifecycle",
+    "worker",
+    "_worker-agent",
+    "_worker-daemon",
 ];
 
 pub fn clean_workspace(name: Option<&str>) -> Option<String> {

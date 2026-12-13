@@ -57,6 +57,7 @@ _ws() {
         'daemon:Manage or run global background daemon'
         'service:Manage systemd user service (ws.service)'
         'activity:Track local activity and sync time reports'
+        'worker:Manage and sync remote SSH worker machines'
         'completion:Generate or install shell completion scripts'
     )
 
@@ -98,6 +99,14 @@ _ws() {
         stage_list=(${(f)"$(ws _complete stages 2>/dev/null)"})
         if [[ -n "$stage_list" ]]; then
             _describe -t stages 'lifecycle stage' stage_list
+        fi
+    }
+
+    _ws_workers() {
+        local -a worker_list
+        worker_list=(${(f)"$(ws _complete workers 2>/dev/null)"})
+        if [[ -n "$worker_list" ]]; then
+            _describe -t workers 'remote worker' worker_list
         fi
     }
 
@@ -1118,6 +1127,25 @@ pub fn query_interfaces() -> Vec<(String, String)> {
     candidates
 }
 
+pub fn query_workers() -> Vec<(String, String)> {
+    let mut candidates = Vec::new();
+    if let Ok(file) = crate::worker::config::load_global_workers() {
+        let mut names: Vec<String> = file.workers.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(cfg) = file.workers.get(&name) {
+                let suffix = if file.default_worker.as_deref() == Some(name.as_str()) {
+                    " [default]"
+                } else {
+                    ""
+                };
+                candidates.push((name, format!("SSH worker ({}){}", cfg.host, suffix)));
+            }
+        }
+    }
+    candidates
+}
+
 pub fn query_completions(query_type: &str, target: Option<&str>) -> Vec<String> {
     match query_type {
         "workspaces" => query_workspaces(true)
@@ -1149,6 +1177,10 @@ pub fn query_completions(query_type: &str, target: Option<&str>) -> Vec<String> 
             .map(|(c, d)| format!("{}:{}", c, d))
             .collect(),
         "interfaces" => query_interfaces()
+            .into_iter()
+            .map(|(c, d)| format!("{}:{}", c, d))
+            .collect(),
+        "workers" => query_workers()
             .into_iter()
             .map(|(c, d)| format!("{}:{}", c, d))
             .collect(),

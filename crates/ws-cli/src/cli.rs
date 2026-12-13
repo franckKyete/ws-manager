@@ -45,6 +45,10 @@ pub enum Commands {
     Info {
         #[arg(help = "Workspace name (@<name>)")]
         name: Option<String>,
+        #[arg(short = 'w', long = "worker", help = "Run on a named remote SSH worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Run on the default remote SSH worker")]
+        remote: bool,
     },
 
     #[command(alias = "switch", about = "Focus or switch to workspace tmux window")]
@@ -109,6 +113,10 @@ pub enum Commands {
     Stop {
         #[arg(help = "Workspace name (@<name>)")]
         name: Option<String>,
+        #[arg(short = 'w', long = "worker", help = "Stop services on a named remote SSH worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Stop services on the default remote SSH worker")]
+        remote: bool,
     },
 
     #[command(about = "Restart running workspace services")]
@@ -117,6 +125,10 @@ pub enum Commands {
         name: Option<String>,
         #[arg(help = "Services to restart (%<repo>)")]
         repos: Vec<String>,
+        #[arg(short = 'w', long = "worker", help = "Restart services on a named remote SSH worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Restart services on the default remote SSH worker")]
+        remote: bool,
     },
 
     #[command(about = "View service logs")]
@@ -137,6 +149,12 @@ pub enum Commands {
         name: Option<String>,
         #[arg(help = "Repository worktree name to open subshell into (%<repo>)")]
         worktree: Option<String>,
+        #[arg(short = 'w', long = "worker", help = "Open interactive shell on a named remote SSH worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Open interactive shell on the default remote SSH worker")]
+        remote: bool,
+        #[arg(long = "no-sync", help = "Skip pre-command sync to the worker")]
+        no_sync: bool,
     },
 
     #[command(about = "Inspect or sync environment variables for a workspace")]
@@ -233,6 +251,16 @@ pub enum Commands {
 
     #[command(about = "Track local activity and sync time reports")]
     Activity(ActivityCommandArgs),
+
+    // ==================== 9. Remote SSH Workers ====================
+    #[command(about = "Manage and sync remote SSH worker machines")]
+    Worker(WorkerCommandArgs),
+
+    #[command(name = "_worker-agent", hide = true)]
+    InternalWorkerAgent,
+
+    #[command(name = "_worker-daemon", hide = true)]
+    InternalWorkerDaemon(WorkerDaemonArgs),
 }
 
 // Subcommand Argument Structs
@@ -332,6 +360,22 @@ pub struct ExecArgs {
 
     #[arg(long = "all", help = "Execute across all worktrees in workspace")]
     pub all: bool,
+
+    #[arg(short = 'w', long = "worker", help = "Execute on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "Execute on the default remote SSH worker")]
+    pub remote: bool,
+
+    #[arg(long = "no-sync", help = "Skip pre-command delta sync to the worker")]
+    pub no_sync: bool,
+
+    #[arg(
+        long = "pull",
+        value_name = "PATH",
+        help = "Pull artifact/file paths back from the worker after execution (repeatable)"
+    )]
+    pub pull: Vec<String>,
 
     #[arg(
         last = true,
@@ -490,6 +534,15 @@ pub struct StartArgs {
         help = "Explicit host LAN IP override"
     )]
     pub lan_ip: Option<String>,
+
+    #[arg(short = 'w', long = "worker", help = "Start services on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "Start services on the default remote SSH worker")]
+    pub remote: bool,
+
+    #[arg(long = "no-sync", help = "Skip pre-start delta sync to the worker")]
+    pub no_sync: bool,
 }
 
 #[derive(Args, Debug)]
@@ -518,6 +571,12 @@ pub struct AttachArgs {
 
     #[arg(short = 'm', long = "mode", help = "Multiplexer engine backend")]
     pub mode: Option<String>,
+
+    #[arg(short = 'w', long = "worker", help = "Attach to services on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "Attach to services on the default remote SSH worker")]
+    pub remote: bool,
 }
 
 #[derive(Args, Debug)]
@@ -538,6 +597,12 @@ pub struct LogsArgs {
         help = "Number of lines to display"
     )]
     pub lines: usize,
+
+    #[arg(short = 'w', long = "worker", help = "View logs on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "View logs on the default remote SSH worker")]
+    pub remote: bool,
 }
 
 #[derive(Args, Debug)]
@@ -594,6 +659,15 @@ pub struct SetupArgs {
         help = "Explicit host LAN IP override"
     )]
     pub lan_ip: Option<String>,
+
+    #[arg(short = 'w', long = "worker", help = "Run setup on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "Run setup on the default remote SSH worker")]
+    pub remote: bool,
+
+    #[arg(long = "no-sync", help = "Skip pre-setup delta sync to the worker")]
+    pub no_sync: bool,
 }
 
 #[derive(Args, Debug)]
@@ -722,6 +796,15 @@ pub struct LifecycleCommandArgs {
         help = "Explicit host LAN IP override"
     )]
     pub lan_ip: Option<String>,
+
+    #[arg(short = 'w', long = "worker", help = "Run lifecycle on a named remote SSH worker")]
+    pub worker: Option<String>,
+
+    #[arg(long = "remote", help = "Run lifecycle on the default remote SSH worker")]
+    pub remote: bool,
+
+    #[arg(long = "no-sync", help = "Skip pre-command delta sync to the worker")]
+    pub no_sync: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1257,4 +1340,293 @@ pub enum ActivityIdsAction {
         #[arg(long, help = "Skip confirmation prompt")]
         yes: bool,
     },
+}
+
+
+// ==================== Remote SSH Workers CLI ====================
+
+#[derive(Args, Debug)]
+pub struct WorkerCommandArgs {
+    #[command(subcommand)]
+    pub action: Option<WorkerAction>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerAction {
+    #[command(
+        about = "Enable this machine to accept remote ws worker connections (verifies sshd is running)"
+    )]
+    Enable {
+        #[arg(
+            long = "remote-root",
+            default_value = "~/ws-workers",
+            help = "Allowed base directory on this worker for mirrored projects"
+        )]
+        remote_root: String,
+        #[arg(
+            long = "ssh-port",
+            help = "Local SSH server port to verify (default: auto-detected from sshd_config or 22)"
+        )]
+        ssh_port: Option<u16>,
+    },
+
+    #[command(about = "Disable this machine from accepting remote ws worker connections")]
+    Disable,
+
+    #[command(
+        about = "Verify SSH + worker opt-in and register a remote worker in ~/.config/ws/workers.yml"
+    )]
+    Add {
+        #[arg(help = "Worker alias name (e.g. 'buildbox', 'cloud-gpu')")]
+        name: String,
+        #[arg(help = "SSH host, IP, or ~/.ssh/config Host alias")]
+        host: String,
+        #[arg(short = 'u', long = "user", help = "SSH username override")]
+        user: Option<String>,
+        #[arg(short = 'p', long = "port", help = "SSH port override")]
+        port: Option<u16>,
+        #[arg(short = 'i', long = "identity", help = "SSH private key path override")]
+        identity: Option<String>,
+        #[arg(
+            long = "remote-root",
+            default_value = "~/ws-workers",
+            help = "Base directory for mirrored projects on the worker"
+        )]
+        remote_root: String,
+        #[arg(long = "ws-bin", default_value = "ws", help = "Path to ws binary on the worker")]
+        ws_bin: String,
+        #[arg(long = "default", help = "Set this worker as the global default")]
+        default: bool,
+    },
+
+    #[command(alias = "ls", about = "List configured remote SSH workers")]
+    List,
+
+    #[command(aliases = ["rm", "delete"], about = "Remove a configured worker")]
+    Remove {
+        #[arg(help = "Worker name to remove")]
+        name: String,
+    },
+
+    #[command(about = "Check connectivity, remote ws version, and system load for a worker")]
+    Status {
+        #[arg(help = "Worker name (checks default or all workers if omitted)")]
+        name: Option<String>,
+    },
+
+    #[command(about = "Bootstrap current project (bares, ws-project.yml, files) onto a worker")]
+    Bootstrap {
+        #[arg(help = "Worker name (uses default if omitted)")]
+        name: Option<String>,
+    },
+
+    #[command(about = "Sync local workspace working-tree deltas to a worker")]
+    Sync {
+        #[arg(help = "Workspace name (@<name>)")]
+        name: Option<String>,
+        #[arg(help = "Repository names (%<repo>)")]
+        repos: Vec<String>,
+        #[arg(short = 'w', long = "worker", help = "Target worker name")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Use default worker")]
+        remote: bool,
+        #[arg(long = "git", help = "Also sync local bare git refs/commits before working-tree sync")]
+        git: bool,
+    },
+
+    #[command(about = "Pull build artifacts or generated files back from a worker")]
+    Pull {
+        #[arg(help = "Workspace name (@<name>), repo (%<repo>), or paths")]
+        args: Vec<String>,
+        #[arg(short = 'w', long = "worker", help = "Source worker name")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Use default worker")]
+        remote: bool,
+    },
+
+    #[command(about = "Continuously watch and sync local edits to a worker in realtime")]
+    Watch {
+        #[arg(help = "Workspace name (@<name>)")]
+        name: Option<String>,
+        #[arg(short = 'w', long = "worker", help = "Target worker name")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Use default worker")]
+        remote: bool,
+        #[arg(short = 'd', long = "daemon", help = "Run watcher detached in background")]
+        daemon: bool,
+        #[arg(long = "stop", help = "Stop background watcher for this workspace/worker")]
+        stop: bool,
+    },
+
+    #[command(about = "Remove mirrored workspace(s) and stop tunnels/watchers on a worker")]
+    Clean {
+        #[arg(help = "Workspace name (@<name>)")]
+        name: Option<String>,
+        #[arg(short = 'w', long = "worker", help = "Target worker name")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Use default worker")]
+        remote: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct WorkerDaemonArgs {
+    #[command(subcommand)]
+    pub action: WorkerDaemonAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerDaemonAction {
+    Tunnel {
+        #[arg(long = "project")]
+        project: PathBuf,
+        #[arg(long = "workspace-dir")]
+        workspace_dir: PathBuf,
+        #[arg(long = "workspace")]
+        workspace: String,
+        #[arg(long = "worker")]
+        worker: String,
+        #[arg(long = "forwards")]
+        forwards: String,
+    },
+    Watch {
+        #[arg(long = "project")]
+        project: PathBuf,
+        #[arg(long = "workspace-dir")]
+        workspace_dir: PathBuf,
+        #[arg(long = "workspace")]
+        workspace: String,
+        #[arg(long = "worker")]
+        worker: String,
+    },
+}
+
+#[cfg(test)]
+mod worker_cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_top_level_workspaces_dir_flag_still_works() {
+        let cli = Cli::try_parse_from(["ws", "-w", "/tmp/my-ws", "list"]).unwrap();
+        assert_eq!(cli.workspaces_dir, Some(PathBuf::from("/tmp/my-ws")));
+        assert!(matches!(cli.command, Some(Commands::List)));
+    }
+
+    #[test]
+    fn test_exec_worker_and_pull_flags() {
+        let cli = Cli::try_parse_from([
+            "ws",
+            "exec",
+            "@feat",
+            "%manager",
+            "-w",
+            "buildbox",
+            "--no-sync",
+            "--pull",
+            "target/release/ws",
+            "--",
+            "cargo",
+            "build",
+            "--release",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Exec(args)) => {
+                assert_eq!(args.name.as_deref(), Some("@feat"));
+                assert_eq!(args.repos, vec!["%manager"]);
+                assert_eq!(args.worker.as_deref(), Some("buildbox"));
+                assert!(!args.remote);
+                assert!(args.no_sync);
+                assert_eq!(args.pull, vec!["target/release/ws"]);
+                assert_eq!(args.command, vec!["cargo", "build", "--release"]);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_start_remote_flag() {
+        let cli = Cli::try_parse_from(["ws", "start", "@feat", "--remote", "-d"]).unwrap();
+        match cli.command {
+            Some(Commands::Start(args)) => {
+                assert_eq!(args.name.as_deref(), Some("@feat"));
+                assert!(args.remote);
+                assert!(args.worker.is_none());
+                assert!(args.daemon);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_worker_subcommands() {
+        let cli = Cli::try_parse_from([
+            "ws",
+            "worker",
+            "add",
+            "buildbox",
+            "10.0.0.5",
+            "-u",
+            "dev",
+            "-p",
+            "2222",
+            "--default",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Worker(WorkerCommandArgs {
+                action:
+                    Some(WorkerAction::Add {
+                        name,
+                        host,
+                        user,
+                        port,
+                        default,
+                        ..
+                    }),
+            })) => {
+                assert_eq!(name, "buildbox");
+                assert_eq!(host, "10.0.0.5");
+                assert_eq!(user.as_deref(), Some("dev"));
+                assert_eq!(port, Some(2222));
+                assert!(default);
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_worker_enable_and_disable_subcommands() {
+        let enable_cli = Cli::try_parse_from([
+            "ws",
+            "worker",
+            "enable",
+            "--remote-root",
+            "/srv/ws-workers",
+            "--ssh-port",
+            "2222",
+        ])
+        .unwrap();
+        match enable_cli.command {
+            Some(Commands::Worker(WorkerCommandArgs {
+                action:
+                    Some(WorkerAction::Enable {
+                        remote_root,
+                        ssh_port,
+                    }),
+            })) => {
+                assert_eq!(remote_root, "/srv/ws-workers");
+                assert_eq!(ssh_port, Some(2222));
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+
+        let disable_cli = Cli::try_parse_from(["ws", "worker", "disable"]).unwrap();
+        assert!(matches!(
+            disable_cli.command,
+            Some(Commands::Worker(WorkerCommandArgs {
+                action: Some(WorkerAction::Disable)
+            }))
+        ));
+    }
 }

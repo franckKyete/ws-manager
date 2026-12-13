@@ -1,3 +1,4 @@
+use crate::commands::worker::{execute_remote_exec, resolve_worker_flag};
 use crate::helpers::{parse_repo_token, sigil_hint};
 use ws_core::output::OutputHandler;
 use ws_core::WorkspaceManager;
@@ -7,6 +8,10 @@ pub fn execute_exec(
     name: Option<&str>,
     repos: &[String],
     all: bool,
+    worker: Option<&str>,
+    remote: bool,
+    no_sync: bool,
+    pull: &[String],
     command: &[String],
 ) -> Result<(), String> {
     let (detected_ws, _) = manager.detect_context(None);
@@ -65,6 +70,23 @@ pub fn execute_exec(
     } else {
         Some(target_repos)
     };
+
+    if let Some(worker_opt) = resolve_worker_flag(worker, remote) {
+        return execute_remote_exec(
+            manager,
+            worker_opt,
+            &ws,
+            filter.as_deref(),
+            all,
+            no_sync,
+            pull,
+            &exec_cmd,
+        );
+    }
+
+    if !pull.is_empty() {
+        return Err("'--pull' can only be used with '-w <worker>' or '--remote'.".to_string());
+    }
 
     let results = manager
         .exec_workspace(&ws, &exec_cmd, filter.as_deref())

@@ -42,6 +42,13 @@ rusqlite = "0.32"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 lz4_flex = "0.11"
+russh = "0.51"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "ecdsa", "encryption", "std"] }
+ssh2-config = "0.5"
+blake3 = "1.5"
+zstd = "0.13"
+bincode = "1.3"
+rpassword = "7"
 
 
 
