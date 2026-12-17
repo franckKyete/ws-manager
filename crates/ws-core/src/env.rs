@@ -18,6 +18,9 @@ lazy_static::lazy_static! {
     static ref SVC_URL_LAN_REGEX: Regex = Regex::new(r"\$\{SERVICE_URL_LAN:([a-zA-Z0-9_-]+)\}").unwrap();
     static ref SVC_URL_PUB_SUB_REGEX: Regex = Regex::new(r"\$\{SERVICE_URL_PUBLIC:([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)\}").unwrap();
     static ref SVC_URL_PUB_REGEX: Regex = Regex::new(r"\$\{SERVICE_URL_PUBLIC:([a-zA-Z0-9_-]+)\}").unwrap();
+    static ref INFRA_HOST_REGEX: Regex = Regex::new(r"\$\{INFRA_HOST:([a-zA-Z0-9_-]+)\}").unwrap();
+    static ref INFRA_PORT_REGEX: Regex = Regex::new(r"\$\{INFRA_PORT:([a-zA-Z0-9_-]+)\}").unwrap();
+    static ref INFRA_URL_REGEX: Regex = Regex::new(r"\$\{INFRA_URL:([a-zA-Z0-9_-]+)\}").unwrap();
     static ref ENV_FALLBACK_REGEX: Regex = Regex::new(r"\$\{ENV:([a-zA-Z0-9_]+)(?::-([^}]*))?\}").unwrap();
 }
 
@@ -214,6 +217,9 @@ impl EnvEngine {
             None => get_lan_ip(interface),
         };
 
+        result = result.replace("${LAN_IP}", &resolved_lan_ip);
+        result = result.replace("${WS_LAN_IP}", &resolved_lan_ip);
+
         let resolved_public_host = match public_host {
             Some(h) => h.to_string(),
             None => std::env::var("WS_PUBLIC_HOST")
@@ -280,6 +286,60 @@ impl EnvEngine {
                 }
             })
             .to_string();
+
+        // 4b. Backing infrastructure service placeholders ${INFRA_HOST/PORT/URL:<name>}
+        if result.contains("${INFRA_") {
+            let infra_reg = workspaces_dir
+                .and_then(|wd| crate::worker::services::InfraRegistry::load(&wd.join(workspace_name)));
+            let project_services: HashMap<String, crate::models::InfraServiceConfig> = project_root
+                .and_then(|pr| {
+                    let cfg_p = pr.join("ws-project.yml");
+                    if cfg_p.is_file() {
+                        fs::read_to_string(&cfg_p).ok().and_then(|content| {
+                            serde_yaml::from_str::<serde_yaml::Value>(&content)
+                                .ok()
+                                .and_then(|doc| {
+                                    doc.get("services").and_then(|sv| {
+                                        serde_yaml::from_value(sv.clone()).ok()
+                                    })
+                                })
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+
+            let lookup_ep = |name: &str| {
+                infra_reg
+                    .as_ref()
+                    .and_then(|r| r.services.get(name).cloned())
+                    .or_else(|| {
+                        crate::worker::services::resolve_local_infra_endpoint(
+                            name,
+                            &project_services,
+                        )
+                    })
+            };
+
+            result = INFRA_HOST_REGEX
+                .replace_all(&result, |caps: &regex::Captures| {
+                    lookup_ep(&caps[1]).map(|e| e.host).unwrap_or_default()
+                })
+                .to_string();
+            result = INFRA_PORT_REGEX
+                .replace_all(&result, |caps: &regex::Captures| {
+                    lookup_ep(&caps[1])
+                        .map(|e| e.port.to_string())
+                        .unwrap_or_default()
+                })
+                .to_string();
+            result = INFRA_URL_REGEX
+                .replace_all(&result, |caps: &regex::Captures| {
+                    lookup_ep(&caps[1]).map(|e| e.url).unwrap_or_default()
+                })
+                .to_string();
+        }
 
         // 5. Host env fallbacks ${ENV:KEY:-default} or ${ENV:KEY}
         result = ENV_FALLBACK_REGEX
@@ -364,6 +424,7 @@ impl EnvEngine {
             Some(ip) => ip.to_string(),
             None => get_lan_ip(interface),
         };
+
         let resolved_public_host = public_host
             .map(|s| s.to_string())
             .or_else(|| app_config.global_env.get("PUBLIC_HOST").cloned())
@@ -469,6 +530,7 @@ impl EnvEngine {
             Some(ip) => ip.to_string(),
             None => get_lan_ip(interface),
         };
+
         let resolved_public_host = public_host
             .map(|s| s.to_string())
             .or_else(|| app_config.global_env.get("PUBLIC_HOST").cloned())
@@ -840,6 +902,7 @@ impl EnvEngine {
             Some(ip) => ip.to_string(),
             None => get_lan_ip(interface),
         };
+
         let pub_host = public_host
             .map(|s| s.to_string())
             .or_else(|| std::env::var("WS_PUBLIC_HOST").ok())

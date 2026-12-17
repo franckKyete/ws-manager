@@ -13,7 +13,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 yaml-edit = "0.3"
 
 tokio = { version = "1.36", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "blocking", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "multipart", "rustls-tls", "charset", "http2", "macos-system-configuration"] }
 
 regex = "1.10"
 lazy_static = "1.4"
@@ -38,7 +38,7 @@ anyhow = "1.0"
 nix = { version = "0.28", features = ["process", "signal", "term", "fs"] }
 libc = "0.2"
 base64 = "0.22"
-rusqlite = "0.32"
+rusqlite = { version = "0.32", features = ["bundled"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 lz4_flex = "0.11"

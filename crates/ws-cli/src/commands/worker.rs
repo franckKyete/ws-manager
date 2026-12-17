@@ -6,14 +6,19 @@ use comfy_table::{presets::UTF8_FULL_CONDENSED, ContentArrangement, Table};
 use dialoguer::{theme::ColorfulTheme, Confirm, MultiSelect, Select};
 use ws_core::output::OutputHandler;
 use ws_core::registry::list_registered_projects;
+use ws_core::toolchain::{
+    analyze_failure, collect_repo_commands, format_failure_hints, resolve_toolchain_spec,
+    ResolvedToolchainSpec,
+};
 use ws_core::utils::get_iso_timestamp;
 use ws_core::worker::agent::run_stdio_agent;
 use ws_core::worker::config::{
-    add_worker, check_local_sshd, detect_local_container_runtime, detect_local_sshd_port,
+    add_worker, check_local_sshd, check_passwordless_sudo, detect_local_container_runtime,
+    detect_local_mise, detect_local_pkg_manager, detect_local_sshd_port, install_local_mise,
     load_global_workers, load_worker_host_config, remove_worker, save_worker_host_config,
-    validate_worker_name, worker_host_config_path, WorkerConfig, WorkerHostConfig,
+    set_default_worker, set_project_default_worker, validate_worker_name, worker_host_config_path,
+    WorkerConfig,
 };
-use ws_core::worker::container::{container_name, resolve_container_spec, ResolvedContainerSpec};
 use ws_core::worker::ssh::HostKeyPolicy;
 use ws_core::worker::ssh_config::current_username;
 use ws_core::worker::sync::SyncStats;
@@ -27,7 +32,7 @@ use ws_core::worker::watch::{
 use ws_core::worker::WorkerOrchestrator;
 use ws_core::WorkspaceManager;
 
-use crate::cli::{WorkerAction, WorkerDaemonAction};
+use crate::cli::{WorkerAction, WorkerDaemonAction, WorkerServiceAction};
 use crate::helpers::{parse_repo_token, resolve_ws_and_repo_args};
 
 /// Returns `Some(Some(name))` for `-w <name>`, `Some(None)` for `--remote`, or `None` for local.
@@ -80,6 +85,8 @@ pub fn execute_internal_worker_daemon(action: WorkerDaemonAction) -> Result<(), 
             workspace,
             worker,
             forwards,
+            bind,
+            lan_ip,
         } => {
             let specs: Vec<PortForwardSpec> = serde_json::from_str(&forwards)
                 .map_err(|e| format!("Invalid forwards JSON: {}", e))?;
@@ -89,6 +96,8 @@ pub fn execute_internal_worker_daemon(action: WorkerDaemonAction) -> Result<(), 
                 &workspace,
                 &worker,
                 specs,
+                &bind,
+                lan_ip,
             ))
         }
         WorkerDaemonAction::Watch {
@@ -96,6 +105,7 @@ pub fn execute_internal_worker_daemon(action: WorkerDaemonAction) -> Result<(), 
             workspace_dir,
             workspace,
             worker,
+            skip_initial_sync,
         } => {
             let app_cfg = ws_core::ConfigLoader::load_config(
                 Some(&project.join("ws-project.yml")),
@@ -114,6 +124,7 @@ pub fn execute_internal_worker_daemon(action: WorkerDaemonAction) -> Result<(), 
                 &worker,
                 repo_dirs,
                 true,
+                skip_initial_sync,
             ))
         }
     }
@@ -135,6 +146,7 @@ pub fn execute_worker_action(
             remote_root,
             ssh_port,
             runtime,
+            allow_sys_packages,
         } => {
             let port = ssh_port.unwrap_or_else(detect_local_sshd_port);
             OutputHandler::print_info(&format!(
@@ -142,18 +154,47 @@ pub fn execute_worker_action(
                 port
             ));
             let banner = check_local_sshd(port).map_err(|e| e.to_string())?;
-            OutputHandler::print_info("Checking container runtime (docker/podman)...");
-            let detected_rt =
-                detect_local_container_runtime(runtime.as_deref()).map_err(|e| e.to_string())?;
+
+            OutputHandler::print_info("Checking mise toolchain manager...");
+            let mise_bin = match detect_local_mise() {
+                Some(bin) => bin,
+                None => {
+                    OutputHandler::print_info(
+                        "mise not found; installing to ~/.local/bin/mise (no root required)...",
+                    );
+                    install_local_mise().map_err(|e| e.to_string())?
+                }
+            };
+
+            let pkg_manager = detect_local_pkg_manager();
+            if allow_sys_packages && !check_passwordless_sudo() {
+                OutputHandler::print_warning(
+                    "--allow-sys-packages was enabled, but 'sudo -n true' did not succeed. \
+                     Configure passwordless sudo for your package manager or remote OS installs will fail with a manual install command.",
+                );
+            }
+
+            let detected_rt = match detect_local_container_runtime(runtime.as_deref()) {
+                Ok(rt) => Some(rt),
+                Err(_) => {
+                    OutputHandler::print_warning(
+                        "No container runtime (docker/podman) detected — backing services (postgres, redis, etc.) will not be available on this worker.",
+                    );
+                    None
+                }
+            };
 
             let host_cfg_path = worker_host_config_path().map_err(|e| e.to_string())?;
-            let host_cfg = WorkerHostConfig {
-                enabled: true,
-                enabled_at: Some(get_iso_timestamp()),
-                allowed_root: remote_root.clone(),
-                ssh_port: port,
-                container_runtime: Some(detected_rt.clone()),
-            };
+            let mut host_cfg =
+                load_worker_host_config(&host_cfg_path).unwrap_or_default();
+            host_cfg.enabled = true;
+            host_cfg.enabled_at = Some(get_iso_timestamp());
+            host_cfg.allowed_root = remote_root.clone();
+            host_cfg.ssh_port = port;
+            host_cfg.container_runtime = detected_rt.clone();
+            host_cfg.mise_bin = Some(mise_bin.clone());
+            host_cfg.allow_sys_packages = allow_sys_packages;
+            host_cfg.pkg_manager = pkg_manager.clone();
             save_worker_host_config(&host_cfg_path, &host_cfg).map_err(|e| e.to_string())?;
 
             let user = current_username();
@@ -165,8 +206,12 @@ pub fn execute_worker_action(
             };
 
             OutputHandler::print_success(&format!(
-                "Worker mode enabled (SSH: {}, container runtime: {}).",
-                banner, detected_rt
+                "Worker mode enabled (SSH: {}, mise: {}, pkg manager: {}, allow-sys-packages: {}, backing services: {}).",
+                banner,
+                mise_bin,
+                pkg_manager.as_deref().unwrap_or("none"),
+                if allow_sys_packages { "yes" } else { "no" },
+                detected_rt.as_deref().unwrap_or("none"),
             ));
             OutputHandler::print_info(&format!(
                 "Allowed root: {} (saved to {})",
@@ -215,6 +260,25 @@ pub fn execute_worker_action(
             no_warm,
         ),
         WorkerAction::List => execute_worker_list(),
+        WorkerAction::Default { name, project } => {
+            if project {
+                let path = set_project_default_worker(&manager.config.project_root, &name)
+                    .map_err(|e| e.to_string())?;
+                OutputHandler::print_success(&format!(
+                    "Set project default worker to '{}' (saved to {}).",
+                    name,
+                    path.display()
+                ));
+            } else {
+                let path = set_default_worker(&name).map_err(|e| e.to_string())?;
+                OutputHandler::print_success(&format!(
+                    "Set global default worker to '{}' (saved to {}).",
+                    name,
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
         WorkerAction::Remove { name } => {
             let removed = remove_worker(&name).map_err(|e| e.to_string())?;
             if removed {
@@ -335,6 +399,12 @@ pub fn execute_worker_action(
             ));
             Ok(())
         }
+        WorkerAction::Cp {
+            src,
+            dst,
+            worker,
+            recursive,
+        } => execute_worker_cp(manager, &src, &dst, worker.as_deref(), recursive),
         WorkerAction::Watch {
             name,
             worker,
@@ -374,6 +444,7 @@ pub fn execute_worker_action(
                     &ws_dir,
                     &ws_name,
                     &orch.resolved.name,
+                    false,
                 )
                 .map_err(|e| e.to_string())?;
                 OutputHandler::print_success(&format!(
@@ -388,6 +459,7 @@ pub fn execute_worker_action(
                     &ws_name,
                     &orch.resolved.name,
                     repo_dirs,
+                    false,
                     false,
                 ))
             }
@@ -416,7 +488,397 @@ pub fn execute_worker_action(
             ));
             Ok(())
         }
+        WorkerAction::Service(svc_args) => execute_worker_service_action(manager, svc_args.action),
     }
+}
+
+fn execute_worker_service_action(
+    manager: &WorkspaceManager,
+    action: Option<WorkerServiceAction>,
+) -> Result<(), String> {
+    use ws_core::models::InfraServiceConfig;
+    use ws_core::worker::services::{
+        local_worker_service_add, local_worker_service_list, local_worker_service_remove,
+        local_worker_service_start, local_worker_service_stop,
+    };
+    use ws_core::worker::ssh::{shell_escape, REMOTE_PATH_EXPORT};
+
+    let action = action.unwrap_or(WorkerServiceAction::List {
+        worker: None,
+        remote: false,
+    });
+
+    // Helper to forward a `ws worker service ...` command to a remote worker when -w/--remote is passed
+    let forward_remote = |worker_opt: Option<&str>, args: Vec<String>| -> Result<(), String> {
+        let orch = WorkerOrchestrator::from_project(&manager.config.project_root, worker_opt)
+            .map_err(|e| e.to_string())?;
+        let rc = run_async(async {
+            let session = orch.connect().await?;
+            let escaped: Vec<String> = args.iter().map(|a| shell_escape(a)).collect();
+            let cmd = format!(
+                "{} && {} worker service {}",
+                REMOTE_PATH_EXPORT,
+                shell_escape(&orch.resolved.config.ws_bin),
+                escaped.join(" ")
+            );
+            let rc = session.exec_streaming(&cmd, false).await?;
+            session.close().await;
+            Ok(rc)
+        })?;
+        if rc != 0 {
+            std::process::exit(rc);
+        }
+        Ok(())
+    };
+
+    match action {
+        WorkerServiceAction::Add {
+            name,
+            preset,
+            version,
+            image,
+            port,
+            env,
+            external,
+            no_start,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                let mut fwd = vec!["add".to_string(), name];
+                if let Some(p) = preset {
+                    fwd.push("--preset".to_string());
+                    fwd.push(p);
+                }
+                if let Some(v) = version {
+                    fwd.push("--version".to_string());
+                    fwd.push(v);
+                }
+                if let Some(i) = image {
+                    fwd.push("--image".to_string());
+                    fwd.push(i);
+                }
+                if let Some(p) = port {
+                    fwd.push("--port".to_string());
+                    fwd.push(p.to_string());
+                }
+                for kv in env {
+                    fwd.push("--env".to_string());
+                    fwd.push(kv);
+                }
+                if let Some(ext) = external {
+                    fwd.push("--external".to_string());
+                    fwd.push(ext);
+                }
+                if no_start {
+                    fwd.push("--no-start".to_string());
+                }
+                return forward_remote(worker_opt, fwd);
+            }
+
+            let mut env_map = std::collections::HashMap::new();
+            for kv in env {
+                if let Some((k, v)) = kv.split_once('=') {
+                    env_map.insert(k.to_string(), v.to_string());
+                } else {
+                    return Err(format!("Invalid --env '{}': expected KEY=VALUE.", kv));
+                }
+            }
+            let cfg = InfraServiceConfig {
+                preset,
+                version,
+                image,
+                scope: Some("worker".to_string()),
+                port,
+                env: env_map,
+                external_url: external,
+                ..Default::default()
+            };
+            let ep = local_worker_service_add(&name, cfg, !no_start).map_err(|e| e.to_string())?;
+            OutputHandler::print_success(&format!(
+                "Worker service '{}' ready at {} ({}).",
+                name, ep.url, ep.scope
+            ));
+            Ok(())
+        }
+        WorkerServiceAction::List { worker, remote } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                return forward_remote(worker_opt, vec!["list".to_string()]);
+            }
+            let rows = local_worker_service_list().map_err(|e| e.to_string())?;
+            if rows.is_empty() {
+                OutputHandler::print_info(
+                    "No worker-wide services configured. Add one with: ws worker service add postgres",
+                );
+                return Ok(());
+            }
+            let mut table = Table::new();
+            table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic);
+            table.set_header(vec!["Service", "Image / Endpoint", "Status", "Port", "Container"]);
+            for r in rows {
+                table.add_row(vec![r.name, r.image_or_url, r.status, r.port, r.container]);
+            }
+            println!("{table}");
+            Ok(())
+        }
+        WorkerServiceAction::Start {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                return forward_remote(worker_opt, vec!["start".to_string(), name]);
+            }
+            let ep = local_worker_service_start(&name).map_err(|e| e.to_string())?;
+            OutputHandler::print_success(&format!(
+                "Started worker service '{}' at {}.",
+                name, ep.url
+            ));
+            Ok(())
+        }
+        WorkerServiceAction::Stop {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                return forward_remote(worker_opt, vec!["stop".to_string(), name]);
+            }
+            local_worker_service_stop(&name).map_err(|e| e.to_string())?;
+            OutputHandler::print_success(&format!("Stopped worker service '{}'.", name));
+            Ok(())
+        }
+        WorkerServiceAction::Remove {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                return forward_remote(worker_opt, vec!["remove".to_string(), name]);
+            }
+            if local_worker_service_remove(&name).map_err(|e| e.to_string())? {
+                OutputHandler::print_success(&format!("Removed worker service '{}'.", name));
+                Ok(())
+            } else {
+                Err(format!("Worker service '{}' not found.", name))
+            }
+        }
+        WorkerServiceAction::Sync { worker, remote: _ } => {
+            let local_services: std::collections::BTreeMap<String, InfraServiceConfig> =
+                worker_host_config_path()
+                    .ok()
+                    .and_then(|p| load_worker_host_config(&p).ok())
+                    .map(|h| h.services.into_iter().collect())
+                    .unwrap_or_default();
+            if local_services.is_empty() {
+                OutputHandler::print_info(
+                    "No local backing services configured to sync. Add one with: ws worker service add <name>",
+                );
+                return Ok(());
+            }
+            let orch = WorkerOrchestrator::from_project(
+                &manager.config.project_root,
+                worker.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            OutputHandler::print_info(&format!(
+                "Syncing {} local backing service(s) to worker '{}'...",
+                local_services.len(),
+                orch.resolved.name
+            ));
+            let (succeeded, failed) =
+                mirror_local_services_to_worker(&orch, &local_services)?;
+            if failed == 0 {
+                OutputHandler::print_success(&format!(
+                    "Synced {} backing service(s) to worker '{}'.",
+                    succeeded, orch.resolved.name
+                ));
+                Ok(())
+            } else {
+                Err(format!(
+                    "Synced {} service(s) to '{}', but {} failed.",
+                    succeeded, orch.resolved.name, failed
+                ))
+            }
+        }
+    }
+}
+
+fn mirror_local_services_to_worker(
+    orch: &WorkerOrchestrator,
+    local_services: &std::collections::BTreeMap<String, ws_core::models::InfraServiceConfig>,
+) -> Result<(usize, usize), String> {
+    let worker_name = orch.resolved.name.clone();
+    run_async(async {
+        let session = orch.connect().await?;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for (svc_name, svc_cfg) in local_services {
+            println!();
+            OutputHandler::print_info(&format!(
+                "Mirroring backing service '{}' onto '{}'...",
+                svc_name, worker_name
+            ));
+            let mut args = vec!["add".to_string(), svc_name.clone()];
+            if let Some(ref p) = svc_cfg.preset {
+                args.push("--preset".to_string());
+                args.push(p.clone());
+            }
+            if let Some(ref v) = svc_cfg.version {
+                args.push("--version".to_string());
+                args.push(v.clone());
+            }
+            if let Some(ref img) = svc_cfg.image {
+                args.push("--image".to_string());
+                args.push(img.clone());
+            }
+            if let Some(port) = svc_cfg.port {
+                args.push("--port".to_string());
+                args.push(port.to_string());
+            }
+            let mut env_keys: Vec<&String> = svc_cfg.env.keys().collect();
+            env_keys.sort();
+            for k in env_keys {
+                if let Some(v) = svc_cfg.env.get(k) {
+                    args.push("--env".to_string());
+                    args.push(format!("{}={}", k, v));
+                }
+            }
+            if let Some(ref ext) = svc_cfg.external_url {
+                args.push("--external".to_string());
+                args.push(ext.clone());
+            }
+            let escaped: Vec<String> = args
+                .iter()
+                .map(|a| ws_core::worker::ssh::shell_escape(a))
+                .collect();
+            let cmd = format!(
+                "{} && {} worker service {}",
+                ws_core::worker::ssh::REMOTE_PATH_EXPORT,
+                ws_core::worker::ssh::shell_escape(&orch.resolved.config.ws_bin),
+                escaped.join(" ")
+            );
+            match session.exec_streaming(&cmd, false).await {
+                Ok(0) => succeeded += 1,
+                Ok(rc) => {
+                    failed += 1;
+                    OutputHandler::print_warning(&format!(
+                        "Failed to mirror service '{}' onto '{}' (exit {}). Continuing...",
+                        svc_name, worker_name, rc
+                    ));
+                }
+                Err(e) => {
+                    failed += 1;
+                    OutputHandler::print_warning(&format!(
+                        "Failed to mirror service '{}' onto '{}': {}. Continuing...",
+                        svc_name, worker_name, e
+                    ));
+                }
+            }
+        }
+        session.close().await;
+        Ok((succeeded, failed))
+    })
+}
+
+fn parse_cp_endpoint(raw: &str, registered: &HashSet<String>) -> Option<(Option<String>, String)> {
+    // `:path` uses default worker (or `-w <worker>`)
+    if let Some(rest) = raw.strip_prefix(':') {
+        return Some((None, rest.to_string()));
+    }
+    // `<worker>:<path>` if `<worker>` is a registered worker name and `raw` isn't a local path
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        if !prefix.is_empty()
+            && registered.contains(prefix)
+            && !std::path::Path::new(raw).exists()
+        {
+            return Some((Some(prefix.to_string()), rest.to_string()));
+        }
+    }
+    None
+}
+
+fn execute_worker_cp(
+    manager: &WorkspaceManager,
+    src: &str,
+    dst: &str,
+    worker_override: Option<&str>,
+    recursive: bool,
+) -> Result<(), String> {
+    let global = load_global_workers().map_err(|e| e.to_string())?;
+    let registered: HashSet<String> = global.workers.keys().cloned().collect();
+
+    let src_remote = parse_cp_endpoint(src, &registered);
+    let dst_remote = parse_cp_endpoint(dst, &registered);
+
+    let (is_pull, worker_opt, remote_path, local_path) = match (src_remote, dst_remote) {
+        (Some((w, rpath)), None) => (true, w.or_else(|| worker_override.map(String::from)), rpath, dst.to_string()),
+        (None, Some((w, rpath))) => (false, w.or_else(|| worker_override.map(String::from)), rpath, src.to_string()),
+        (Some(_), Some(_)) => {
+            return Err("Both source and destination are remote. Specify one local path and one remote '<worker>:<path>' or ':<path>'.".to_string());
+        }
+        (None, None) => {
+            return Err("Neither source nor destination specifies a worker. Prefix the remote path with '<worker>:' or ':' (for default worker), e.g.: ws worker cp :~/file.txt ./file.txt".to_string());
+        }
+    };
+
+    let orch = WorkerOrchestrator::from_project(
+        &manager.config.project_root,
+        worker_opt.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    let target = ws_core::worker::ssh_config::resolve_ssh_target(&orch.resolved.config)
+        .map_err(|e| e.to_string())?;
+
+    let mut scp = std::process::Command::new("scp");
+    if recursive || (!is_pull && std::path::Path::new(&local_path).is_dir()) {
+        scp.arg("-r");
+    }
+    if target.port != 22 {
+        scp.arg("-P").arg(target.port.to_string());
+    }
+    if let Some(id) = target.identity_files.iter().find(|p| p.is_file()) {
+        scp.arg("-i").arg(id);
+    }
+    if !target.proxy_jump.is_empty() {
+        let hops: Vec<String> = target
+            .proxy_jump
+            .iter()
+            .map(|h| {
+                if h.port != 22 {
+                    format!("{}@{}:{}", h.user, h.hostname, h.port)
+                } else {
+                    format!("{}@{}", h.user, h.hostname)
+                }
+            })
+            .collect();
+        scp.arg("-J").arg(hops.join(","));
+    }
+
+    let remote_spec = format!("{}@{}:{}", target.user, target.hostname, remote_path);
+    if is_pull {
+        OutputHandler::print_info(&format!(
+            "Copying {}:{} -> {}...",
+            orch.resolved.name, remote_path, local_path
+        ));
+        scp.arg(&remote_spec).arg(&local_path);
+    } else {
+        OutputHandler::print_info(&format!(
+            "Copying {} -> {}:{}...",
+            local_path, orch.resolved.name, remote_path
+        ));
+        scp.arg(&local_path).arg(&remote_spec);
+    }
+
+    let status = scp
+        .status()
+        .map_err(|e| format!("Failed to execute 'scp' (is OpenSSH client installed?): {}", e))?;
+    if !status.success() {
+        return Err(format!("scp exited with status {}", status));
+    }
+    Ok(())
 }
 
 fn execute_worker_list() -> Result<(), String> {
@@ -548,7 +1010,7 @@ pub fn execute_remote_exec(
 
     let exit_code = run_async(async {
         let session = orch.connect().await?;
-        let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
+        let caps = orch.query_worker_capabilities_with_session(&session).await?;
         let remote_project_dir = if no_sync {
             orch.ensure_remote_workspace_with_session(&session, manager, ws_name, false)
                 .await?
@@ -560,41 +1022,60 @@ pub fn execute_remote_exec(
             dir
         };
 
+        let infra = if !caps.container_runtime.is_empty() {
+            orch.ensure_workspace_services_with_session(
+                &session,
+                manager,
+                ws_name,
+                &caps.container_runtime,
+                &remote_project_dir,
+            )
+            .await?
+        } else {
+            ws_core::worker::services::InfraRegistry::default()
+        };
+
+        let tc_registry = orch
+            .ensure_workspace_toolchains_with_session(
+                &session,
+                manager,
+                ws_name,
+                &caps,
+                &remote_project_dir,
+            )
+            .await?;
+
+        let pkg_mgr_opt = if caps.pkg_manager.is_empty() {
+            None
+        } else {
+            Some(caps.pkg_manager.as_str())
+        };
+
         let mut last_nonzero = 0i32;
         for repo_name in &target_repos {
             let repo_state = match meta.repositories.get(repo_name) {
                 Some(s) => s,
                 None => continue,
             };
-            let (cname, _spec) = orch
-                .ensure_repo_container_with_session(
-                    &session,
-                    manager,
-                    ws_name,
-                    repo_name,
-                    &runtime,
-                    &worker_os,
-                    &remote_project_dir,
-                )
-                .await?;
             let remote_repo_dir = format!(
                 "{}/workspaces/{}/{}",
                 remote_project_dir, ws_name, repo_state.path
             );
             if target_repos.len() > 1 {
                 OutputHandler::print_info(&format!(
-                    "[{} / %{}] Running in container '{}'...",
-                    orch.resolved.name, repo_name, cname
+                    "[{} / %{}] Running via mise...",
+                    orch.resolved.name, repo_name
                 ));
             }
             let rc = orch
-                .exec_in_repo_container_with_session(
+                .exec_with_toolchain_with_session(
                     &session,
-                    &runtime,
-                    &cname,
+                    tc_registry.get(repo_name),
+                    pkg_mgr_opt,
                     &remote_repo_dir,
                     ws_name,
                     repo_name,
+                    &infra,
                     command,
                     true,
                 )
@@ -671,7 +1152,7 @@ pub fn execute_remote_shell(
 
     let exit_code = run_async(async {
         let session = orch.connect().await?;
-        let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
+        let caps = orch.query_worker_capabilities_with_session(&session).await?;
         let remote_project_dir = if no_sync {
             orch.ensure_remote_workspace_with_session(&session, manager, ws_name, false)
                 .await?
@@ -682,14 +1163,24 @@ pub fn execute_remote_shell(
             OutputHandler::print_info(&format_sync_summary(&orch.resolved.name, &stats, elapsed));
             dir
         };
-        let (cname, _) = orch
-            .ensure_repo_container_with_session(
+        let infra = if !caps.container_runtime.is_empty() {
+            orch.ensure_workspace_services_with_session(
                 &session,
                 manager,
                 ws_name,
-                &target_repo,
-                &runtime,
-                &worker_os,
+                &caps.container_runtime,
+                &remote_project_dir,
+            )
+            .await?
+        } else {
+            ws_core::worker::services::InfraRegistry::default()
+        };
+        let tc_registry = orch
+            .ensure_workspace_toolchains_with_session(
+                &session,
+                manager,
+                ws_name,
+                &caps,
                 &remote_project_dir,
             )
             .await?;
@@ -699,13 +1190,13 @@ pub fn execute_remote_shell(
             format!("{}/workspaces/{}", remote_project_dir, ws_name)
         };
         let rc = orch
-            .shell_in_repo_container_with_session(
+            .shell_with_toolchain_with_session(
                 &session,
-                &runtime,
-                &cname,
+                tc_registry.get(&target_repo),
                 &remote_workdir,
                 ws_name,
                 &target_repo,
+                &infra,
             )
             .await?;
         session.close().await;
@@ -716,6 +1207,39 @@ pub fn execute_remote_shell(
         std::process::exit(exit_code);
     }
     Ok(())
+}
+
+fn build_remote_attach_env_prefix(
+    worker_name: &str,
+    tunnel: Option<&ws_core::worker::tunnel::TunnelState>,
+) -> String {
+    let mut parts = vec![format!(
+        "export WS_REMOTE_WORKER={}",
+        ws_core::worker::ssh::shell_escape(worker_name)
+    )];
+    if let Some(ts) = tunnel {
+        let map_str = ts
+            .forwards
+            .iter()
+            .map(|f| format!("{}:{}={}", f.service, f.remote_port, f.local_port))
+            .collect::<Vec<_>>()
+            .join(",");
+        if !map_str.is_empty() {
+            parts.push(format!(
+                "export WS_REMOTE_PORT_MAP={}",
+                ws_core::worker::ssh::shell_escape(&map_str)
+            ));
+        }
+        if ts.bind_addr == "0.0.0.0" {
+            if let Some(ref ip) = ts.lan_ip {
+                parts.push(format!(
+                    "export WS_REMOTE_LAN_IP={}",
+                    ws_core::worker::ssh::shell_escape(ip)
+                ));
+            }
+        }
+    }
+    format!("{}; ", parts.join("; "))
 }
 
 pub fn execute_remote_ws_passthrough(
@@ -742,8 +1266,227 @@ pub fn execute_remote_ws_passthrough(
                 .await?
         };
 
-        let cmd = orch.build_remote_ws_cmd(&remote_project_dir, ws_args);
-        let rc = session.exec_streaming(&cmd, interactive_pty).await?;
+        let mut pkg_mgr_for_diag: Option<String> = None;
+        if do_sync {
+            if let Ok(caps) = orch.query_worker_capabilities_with_session(&session).await {
+                if !caps.pkg_manager.is_empty() {
+                    pkg_mgr_for_diag = Some(caps.pkg_manager.clone());
+                }
+                if !caps.container_runtime.is_empty() {
+                    let _ = orch
+                        .ensure_workspace_services_with_session(
+                            &session,
+                            manager,
+                            ws_name,
+                            &caps.container_runtime,
+                            &remote_project_dir,
+                        )
+                        .await?;
+                }
+                let _ = orch
+                    .ensure_workspace_toolchains_with_session(
+                        &session,
+                        manager,
+                        ws_name,
+                        &caps,
+                        &remote_project_dir,
+                    )
+                    .await?;
+            }
+        }
+
+        let is_lifecycle_or_setup = matches!(
+            ws_args.first().map(|s| s.as_str()),
+            Some("lifecycle") | Some("setup")
+        );
+        let base_cmd = orch.build_remote_ws_cmd(&remote_project_dir, ws_args);
+        let cmd = if ws_args.first().map(|s| s.as_str()) == Some("attach") {
+            let tunnel = manager
+                .get_workspace_info(ws_name)
+                .ok()
+                .and_then(|(_, ws_dir)| get_active_tunnel(&ws_dir, &orch.resolved.name));
+            format!(
+                "{}{}",
+                build_remote_attach_env_prefix(&orch.resolved.name, tunnel.as_ref()),
+                base_cmd
+            )
+        } else if is_lifecycle_or_setup {
+            let mut prefix = "export WS_WORKER_EXEC=1; ".to_string();
+            if manager.config.workspace.expose_lan {
+                let ip = ws_core::network::get_lan_ip(None);
+                prefix.push_str(&format!(
+                    "export WS_LAN_IP={}; ",
+                    ws_core::worker::ssh::shell_escape(&ip)
+                ));
+            }
+            format!("{}{}", prefix, base_cmd)
+        } else {
+            base_cmd
+        };
+        let (rc, tail) = session
+            .exec_streaming_with_tail(&cmd, interactive_pty)
+            .await?;
+        if rc != 0 {
+            let hints = analyze_failure(&tail, pkg_mgr_for_diag.as_deref());
+            if let Some(msg) = format_failure_hints(&hints) {
+                OutputHandler::print_warning(&msg);
+            }
+            session.close().await;
+            return Ok(rc);
+        }
+
+        // Run any `where: local` lifecycle hooks locally (pulling declared `pull:` artifacts first)
+        if is_lifecycle_or_setup && !ws_args.iter().any(|a| a == "status" || a == "--dry-run") {
+            let (meta, ws_dir) = manager.get_workspace_info(ws_name)?;
+            let mut explicit_repos: Vec<String> = ws_args
+                .iter()
+                .filter_map(|a| a.strip_prefix('%').map(|s| s.to_string()))
+                .collect();
+            if explicit_repos.is_empty() {
+                explicit_repos = meta.repositories.keys().cloned().collect();
+                explicit_repos.sort();
+            }
+            let stages: Vec<String> = ws_args
+                .iter()
+                .filter(|a| a.starts_with('+'))
+                .cloned()
+                .collect();
+            let stage_filter = if stages.is_empty() {
+                None
+            } else {
+                Some(stages.as_slice())
+            };
+
+            let deferred = ws_core::lifecycle::collect_deferred_local_hooks(
+                &manager.config,
+                &explicit_repos,
+                stage_filter,
+            );
+            if !deferred.is_empty() {
+                let slot = ws_core::env::EnvEngine::get_workspace_slot(
+                    &manager.config.workspaces_dir,
+                    ws_name,
+                );
+                let lan_ip = ws_core::network::get_lan_ip(None);
+                let mut local_rc = 0i32;
+
+                for (repo_opt, stage_key, hook) in deferred {
+                    let Some(ref raw_cmd) = hook.run else {
+                        continue;
+                    };
+                    if !hook.pull.is_empty() {
+                        OutputHandler::print_info(&format!(
+                            "Pulling {} artifact path(s) from '{}' before local hook ({})...",
+                            hook.pull.len(),
+                            orch.resolved.name,
+                            stage_key
+                        ));
+                        let (count, bytes, missing) = orch
+                            .pull_artifacts_with_session(
+                                &session,
+                                manager,
+                                ws_name,
+                                repo_opt.as_deref(),
+                                &hook.pull,
+                            )
+                            .await?;
+                        if !missing.is_empty() {
+                            OutputHandler::print_warning(&format!(
+                                "Pull paths not found on '{}': {}",
+                                orch.resolved.name,
+                                missing.join(", ")
+                            ));
+                        }
+                        if count > 0 {
+                            OutputHandler::print_success(&format!(
+                                "Pulled {} file(s) ({:.1} KB) from '{}'.",
+                                count,
+                                (bytes as f64) / 1024.0,
+                                orch.resolved.name
+                            ));
+                        }
+                    }
+
+                    let (work_dir, env_vars, expanded) = if let Some(ref r_name) = repo_opt {
+                        let repo_state = match meta.repositories.get(r_name) {
+                            Some(s) => s,
+                            None => continue,
+                        };
+                        let wt_dir = ws_dir.join(&repo_state.path);
+                        let env_vars = ws_core::env::EnvEngine::resolve_repo_env(
+                            &manager.config,
+                            ws_name,
+                            r_name,
+                            slot,
+                            None,
+                            Some(&lan_ip),
+                            Some(&lan_ip),
+                            None,
+                        );
+                        let exp = ws_core::env::EnvEngine::expand_command(
+                            raw_cmd,
+                            &env_vars,
+                            ws_name,
+                            r_name,
+                            slot,
+                            Some(&manager.config.project_root),
+                            Some(&manager.config.workspaces_dir),
+                            None,
+                            Some(&lan_ip),
+                            Some(&lan_ip),
+                            None,
+                        );
+                        (wt_dir, env_vars, exp)
+                    } else {
+                        let env_vars = ws_core::env::EnvEngine::resolve_workspace_env(
+                            &manager.config,
+                            ws_name,
+                            slot,
+                            None,
+                            Some(&lan_ip),
+                            Some(&lan_ip),
+                            None,
+                        );
+                        let exp = ws_core::env::EnvEngine::expand_command(
+                            raw_cmd,
+                            &env_vars,
+                            ws_name,
+                            ws_name,
+                            slot,
+                            Some(&manager.config.project_root),
+                            Some(&manager.config.workspaces_dir),
+                            None,
+                            Some(&lan_ip),
+                            Some(&lan_ip),
+                            None,
+                        );
+                        (ws_dir.clone(), env_vars, exp)
+                    };
+
+                    let cwd = match &hook.cwd {
+                        Some(rel) => work_dir.join(rel),
+                        None => work_dir,
+                    };
+
+                    OutputHandler::print_info(&format!(
+                        "[local / {}] Running deferred hook...",
+                        stage_key
+                    ));
+                    OutputHandler::print_command_start(&expanded);
+                    let t0 = std::time::Instant::now();
+                    let ret = ws_core::workspace::run_shell_command(&expanded, &cwd, Some(&env_vars));
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    OutputHandler::print_command_done(&expanded, elapsed, ret == 0, ret);
+                    if ret != 0 && !hook.continue_on_error {
+                        local_rc = ret;
+                        break;
+                    }
+                }
+                session.close().await;
+                return Ok(local_rc);
+            }
+        }
+
         session.close().await;
         Ok(rc)
     })?;
@@ -761,29 +1504,62 @@ pub fn execute_remote_start(
     start_ws_args: &[String],
     detached: bool,
     no_sync: bool,
+    no_watch: bool,
     attach_mode: Option<&str>,
+    expose_lan: bool,
+    client_lan_ip: Option<&str>,
 ) -> Result<(), String> {
     let orch = WorkerOrchestrator::from_project(&manager.config.project_root, worker_name)
         .map_err(|e| e.to_string())?;
 
-    let (remote_project_dir, tunnel_state) = run_async(orch.start_remote_services(
+    let (remote_project_dir, tunnel_state, watch_state) = run_async(orch.start_remote_services(
         manager,
         ws_name,
         start_ws_args,
         no_sync,
+        no_watch,
+        expose_lan,
+        client_lan_ip,
     ))?;
 
     if let Some(ref ts) = tunnel_state {
+        let lan_display_ip = if ts.bind_addr == "0.0.0.0" {
+            ts.lan_ip.as_deref().or(client_lan_ip)
+        } else {
+            None
+        };
+        let scope_label = if lan_display_ip.is_some() {
+            "LAN-exposed "
+        } else {
+            ""
+        };
         OutputHandler::print_success(&format!(
-            "Services started on '{}' with {} forwarded port(s) (tunnel PID {}):",
+            "Services started on '{}' with {} {}forwarded port(s) (tunnel PID {}):",
             orch.resolved.name,
             ts.forwards.len(),
+            scope_label,
             ts.pid
         ));
+        let mut shifted_any = false;
         for f in &ts.forwards {
-            println!(
-                "  • %{} ({}) -> http://127.0.0.1:{} (remote :{})",
-                f.service, f.port_name, f.local_port, f.remote_port
+            if let Some(ip) = lan_display_ip {
+                println!(
+                    "  • %{} ({}) -> http://{}:{} (remote :{}) [LAN]",
+                    f.service, f.port_name, ip, f.local_port, f.remote_port
+                );
+                if f.local_port != f.remote_port {
+                    shifted_any = true;
+                }
+            } else {
+                println!(
+                    "  • %{} ({}) -> http://127.0.0.1:{} (remote :{})",
+                    f.service, f.port_name, f.local_port, f.remote_port
+                );
+            }
+        }
+        if shifted_any {
+            OutputHandler::print_warning(
+                "One or more local ports were busy and shifted; remote SERVICE_URL_LAN values still point to the original remote port(s).",
             );
         }
     } else {
@@ -793,15 +1569,32 @@ pub fn execute_remote_start(
         ));
     }
 
+    if let Some(ref ws) = watch_state {
+        OutputHandler::print_info(&format!(
+            "Live file-sync watcher active (PID {}) -> '{}' (repos, workspace & project files).",
+            ws.pid, orch.resolved.name
+        ));
+    }
+
     if !detached {
-        let mut attach_args = vec!["attach".to_string(), format!("@{}", ws_name)];
+        let mut attach_args = vec![
+            "attach".to_string(),
+            format!("@{}", ws_name),
+            "--all".to_string(),
+        ];
         if let Some(m) = attach_mode {
             attach_args.push("--mode".to_string());
             attach_args.push(m.to_string());
         }
         let rc = run_async(async {
             let session = orch.connect().await?;
-            let cmd = orch.build_remote_ws_cmd(&remote_project_dir, &attach_args);
+            let env_prefix =
+                build_remote_attach_env_prefix(&orch.resolved.name, tunnel_state.as_ref());
+            let cmd = format!(
+                "{}{}",
+                env_prefix,
+                orch.build_remote_ws_cmd(&remote_project_dir, &attach_args)
+            );
             let rc = session.exec_streaming(&cmd, true).await?;
             session.close().await;
             Ok(rc)
@@ -910,7 +1703,7 @@ struct DiscoveredProject {
     root: PathBuf,
     app_config: ws_core::models::AppConfig,
     active_workspaces: Vec<String>,
-    repo_specs: Vec<(String, ResolvedContainerSpec)>,
+    repo_specs: Vec<(String, ResolvedToolchainSpec)>,
     is_current: bool,
 }
 
@@ -982,14 +1775,15 @@ fn discover_warmable_projects(current_manager: &WorkspaceManager) -> Vec<Discove
                     None
                 }
             });
-            if let Ok(spec) = resolve_container_spec(
+            let extra_cmds = collect_repo_commands(&app_config, Some(repo_cfg));
+            let spec = resolve_toolchain_spec(
                 &root,
-                app_config.container.as_ref(),
-                repo_cfg.container.as_ref(),
+                app_config.toolchain.as_ref(),
+                repo_cfg.toolchain.as_ref(),
                 sample_checkout.as_deref(),
-            ) {
-                repo_specs.push((r_name, spec));
-            }
+                &extra_cmds,
+            );
+            repo_specs.push((r_name, spec));
         }
 
         out.push(DiscoveredProject {
@@ -1026,7 +1820,7 @@ fn execute_worker_add_interactive(
     cfg.ws_bin = ws_bin;
 
     OutputHandler::print_info(&format!(
-        "Verifying SSH connection, worker opt-in, and container runtime for '{}' ({})...",
+        "Verifying SSH connection, worker opt-in, and mise toolchain manager for '{}' ({})...",
         name, host
     ));
     let report = run_async(WorkerOrchestrator::verify_config(
@@ -1035,16 +1829,26 @@ fn execute_worker_add_interactive(
         HostKeyPolicy::default(),
     ))?;
 
-    if report.container_runtime.trim().is_empty() {
+    if report.mise_bin.trim().is_empty() {
         return Err(format!(
-            "Worker '{}' has no container runtime (docker/podman) enabled. Run 'ws worker enable' on the worker first.",
+            "Worker '{}' has no 'mise' binary enabled. Run 'ws worker enable' on the worker first.",
             name
         ));
     }
 
     OutputHandler::print_success(&format!(
-        "Verified '{}' ({}, ws {}, runtime: {}, {}c).",
-        name, report.hostname, report.ws_version, report.container_runtime, report.cpus
+        "Verified '{}' ({}, ws {}, mise: {}, pkg: {}, allow-sys-packages: {}, {}c).",
+        name,
+        report.hostname,
+        report.ws_version,
+        report.mise_bin,
+        if report.pkg_manager.is_empty() {
+            "none"
+        } else {
+            report.pkg_manager.as_str()
+        },
+        if report.allow_sys_packages { "yes" } else { "no" },
+        report.cpus
     ));
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1091,8 +1895,8 @@ fn execute_worker_add_interactive(
                 let mode_choice = Select::with_theme(&theme)
                     .with_prompt("Warm-up mode")
                     .items(&[
-                        "Images only  (pull/build images; bootstrap workspaces on first use)",
-                        "Full warm-up (bootstrap projects, sync workspaces & start containers)",
+                        "Toolchains only  (install mise tools & OS packages; bootstrap workspaces on first use)",
+                        "Full warm-up     (bootstrap projects, sync workspaces & install toolchains)",
                     ])
                     .default(0)
                     .interact()
@@ -1116,6 +1920,14 @@ fn execute_worker_add_interactive(
         }
     }
 
+    // Load local worker-wide backing services so they can be mirrored onto the new worker
+    let local_services: std::collections::BTreeMap<String, ws_core::models::InfraServiceConfig> =
+        worker_host_config_path()
+            .ok()
+            .and_then(|p| load_worker_host_config(&p).ok())
+            .map(|h| h.services.into_iter().collect())
+            .unwrap_or_default();
+
     // Print structured table summary of everything that will be created/downloaded
     println!();
     OutputHandler::print_info("Planned Worker Registration:");
@@ -1123,162 +1935,126 @@ fn execute_worker_add_interactive(
     reg_table
         .load_preset(UTF8_FULL_CONDENSED)
         .set_content_arrangement(ContentArrangement::Dynamic);
-    reg_table.set_header(vec!["Worker", "Host", "Runtime", "Remote Root", "Default"]);
+    reg_table.set_header(vec![
+        "Worker",
+        "Host",
+        "mise",
+        "Sys Pkgs",
+        "Services",
+        "Remote Root",
+        "Default",
+    ]);
     reg_table.add_row(vec![
         name,
         cfg.host.as_str(),
-        report.container_runtime.as_str(),
+        report.mise_bin.as_str(),
+        if report.allow_sys_packages {
+            "auto"
+        } else {
+            "manual"
+        },
+        if report.container_runtime.is_empty() {
+            "none"
+        } else {
+            report.container_runtime.as_str()
+        },
         cfg.remote_root.as_str(),
         if default { "yes" } else { "no" },
     ]);
     println!("{reg_table}");
 
+    if !local_services.is_empty() {
+        println!();
+        if report.container_runtime.is_empty() {
+            OutputHandler::print_warning(&format!(
+                "Worker '{}' has no container runtime (docker/podman) — {} local backing service(s) will not be mirrored.",
+                name,
+                local_services.len()
+            ));
+        } else {
+            OutputHandler::print_info("Backing Services to Mirror (from local):");
+            let mut svc_table = Table::new();
+            svc_table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic);
+            svc_table.set_header(vec!["Service", "Image / Preset", "Port", "Env Keys"]);
+            for (svc_name, svc_cfg) in &local_services {
+                let target = if let Some(ref ext) = svc_cfg.external_url {
+                    ext.clone()
+                } else if let Some(ref img) = svc_cfg.image {
+                    img.clone()
+                } else {
+                    let base = svc_cfg.preset.as_deref().unwrap_or(svc_name.as_str());
+                    match svc_cfg.version.as_deref() {
+                        Some(v) => format!("{}:{}", base, v),
+                        None => base.to_string(),
+                    }
+                };
+                let port_str = svc_cfg
+                    .port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let mut keys: Vec<&String> = svc_cfg.env.keys().collect();
+                keys.sort();
+                let env_str = if keys.is_empty() {
+                    "-".to_string()
+                } else {
+                    keys.into_iter().cloned().collect::<Vec<_>>().join(", ")
+                };
+                svc_table.add_row(vec![svc_name.clone(), target, port_str, env_str]);
+            }
+            println!("{svc_table}");
+        }
+    }
+
     if warmup_mode != WarmupMode::None && !selected_indices.is_empty() {
-        // Group repos by unique image tag for a clean summary table
-        let mut image_rows: Vec<(ResolvedContainerSpec, Vec<String>)> = Vec::new();
+        println!();
+        OutputHandler::print_info("Toolchains & System Packages to Provision:");
+        let mut tc_table = Table::new();
+        tc_table
+            .load_preset(UTF8_FULL_CONDENSED)
+            .set_content_arrangement(ContentArrangement::Dynamic);
+        tc_table.set_header(vec![
+            "Project / Repo",
+            "mise Tools",
+            "System Packages",
+            "PHP Exts",
+        ]);
         for &idx in &selected_indices {
             let proj = &discovered[idx];
             for (r_name, spec) in &proj.repo_specs {
-                let repo_ref = format!("{}/%{}", proj.name, r_name);
-                if let Some(existing) = image_rows
-                    .iter_mut()
-                    .find(|(s, _)| s.image_tag == spec.image_tag)
-                {
-                    existing.1.push(repo_ref);
-                } else {
-                    image_rows.push((spec.clone(), vec![repo_ref]));
-                }
-            }
-        }
-
-        if !image_rows.is_empty() {
-            println!();
-            OutputHandler::print_info("Checking image sizes on worker...");
-            let probe_orch = WorkerOrchestrator::with_resolved(
-                ws_core::worker::config::ResolvedWorker {
-                    name: name.to_string(),
-                    config: cfg.clone(),
-                    project_name: String::new(),
-                    sync: ws_core::worker::config::WorkerSyncConfig::default(),
-                },
-                HostKeyPolicy::default(),
-            );
-            let specs_to_probe: Vec<ResolvedContainerSpec> =
-                image_rows.iter().map(|(s, _)| s.clone()).collect();
-            let probed_sizes = run_async(async {
-                let session = probe_orch.connect().await?;
-                let mut results = Vec::with_capacity(specs_to_probe.len());
-                for sp in &specs_to_probe {
-                    let est = probe_orch
-                        .probe_image_size_with_session(
-                            &session,
-                            &report.container_runtime,
-                            &report.arch,
-                            sp,
-                        )
-                        .await;
-                    results.push(est);
-                }
-                session.close().await;
-                Ok(results)
-            })
-            .unwrap_or_else(|_| {
-                specs_to_probe
-                    .iter()
-                    .map(|sp| ws_core::worker::container::ImageSizeEstimate::Heuristic {
-                        est_mb: ws_core::worker::container::estimate_base_image_mb(&sp.base_image)
-                            + ws_core::worker::container::estimate_packages_mb(&sp.packages),
-                    })
-                    .collect()
-            });
-
-            println!();
-            OutputHandler::print_info("Container Images to Pull / Build:");
-            let mut img_table = Table::new();
-            img_table
-                .load_preset(UTF8_FULL_CONDENSED)
-                .set_content_arrangement(ContentArrangement::Dynamic);
-            img_table.set_header(vec![
-                "Image Tag",
-                "Base Image",
-                "Est. Size",
-                "Packages",
-                "Source",
-                "Repos",
-            ]);
-            let mut total_dl_mb: u64 = 0;
-            for ((spec, repos), size_est) in image_rows.iter().zip(probed_sizes.iter()) {
-                total_dl_mb += size_est.estimated_download_mb();
-                let pkgs = if spec.packages.is_empty() {
+                let tools_str = if spec.tools.is_empty() {
                     "-".to_string()
                 } else {
-                    spec.packages.join(", ")
-                };
-                img_table.add_row(vec![
-                    spec.image_tag.clone(),
-                    spec.base_image.clone(),
-                    size_est.display(),
-                    pkgs,
-                    spec.source.clone(),
-                    repos.join(", "),
-                ]);
-            }
-            println!("{img_table}");
-            if total_dl_mb == 0 {
-                println!("  Total estimated download: 0 MB (all images already cached on worker)");
-            } else {
-                println!(
-                    "  Total estimated download: ~{} MB across {} image(s)",
-                    total_dl_mb,
-                    image_rows.len()
-                );
-            }
-        }
-
-        if warmup_mode == WarmupMode::Full {
-            println!();
-            OutputHandler::print_info("Projects & Warm Containers to Create:");
-            let mut full_table = Table::new();
-            full_table
-                .load_preset(UTF8_FULL_CONDENSED)
-                .set_content_arrangement(ContentArrangement::Dynamic);
-            full_table.set_header(vec!["Project", "Workspaces", "Containers"]);
-            for &idx in &selected_indices {
-                let proj = &discovered[idx];
-                let ws_list = if proj.active_workspaces.is_empty() {
-                    "-".to_string()
-                } else {
-                    proj.active_workspaces
+                    spec.tools
                         .iter()
-                        .map(|w| format!("@{}", w))
+                        .map(|(k, v)| format!("{}@{}", k, v))
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                let mut cnames = Vec::new();
-                for ws_n in &proj.active_workspaces {
-                    for (r_name, spec) in &proj.repo_specs {
-                        let cname = container_name(
-                            &proj.name,
-                            ws_n,
-                            if spec.workspace_scoped {
-                                None
-                            } else {
-                                Some(r_name.as_str())
-                            },
-                        );
-                        if !cnames.contains(&cname) {
-                            cnames.push(cname);
-                        }
-                    }
-                }
-                let c_list = if cnames.is_empty() {
+                let pkgs_str = if spec.system_packages.is_empty() {
                     "-".to_string()
                 } else {
-                    cnames.join(", ")
+                    spec.system_packages.join(", ")
                 };
-                full_table.add_row(vec![proj.name.clone(), ws_list, c_list]);
+                let exts_str = if spec.php_extensions.is_empty() {
+                    "-".to_string()
+                } else {
+                    spec.php_extensions.join(", ")
+                };
+                tc_table.add_row(vec![
+                    format!("{}/%{}", proj.name, r_name),
+                    tools_str,
+                    pkgs_str,
+                    exts_str,
+                ]);
             }
-            println!("{full_table}");
+        }
+        println!("{tc_table}");
+        if !report.allow_sys_packages {
+            OutputHandler::print_warning(
+                "Note: --allow-sys-packages is not enabled on this worker; missing OS packages will be printed as a manual install command.",
+            );
         }
     }
 
@@ -1298,24 +2074,44 @@ fn execute_worker_add_interactive(
         println!();
     }
 
-    // Persist worker immediately now that SSH + opt-in + runtime are verified and user confirmed
+    // Persist worker immediately now that SSH + opt-in + mise are verified and user confirmed
+    let cfg_for_services = cfg.clone();
     let path = add_worker(name, cfg, default).map_err(|e| e.to_string())?;
     OutputHandler::print_success(&format!(
-        "Registered worker '{}' ({}, ws {}, runtime: {}, {}c) in {}",
+        "Registered worker '{}' ({}, ws {}, mise: {}, {}c) in {}",
         name,
         report.hostname,
         report.ws_version,
-        report.container_runtime,
+        report.mise_bin,
         report.cpus,
         path.display()
     ));
+
+    // Mirror all local worker-wide backing services onto the newly added worker
+    if !local_services.is_empty() && !report.container_runtime.is_empty() {
+        let svc_orch = WorkerOrchestrator::with_resolved(
+            ws_core::worker::config::ResolvedWorker {
+                name: name.to_string(),
+                config: cfg_for_services,
+                project_name: String::new(),
+                sync: ws_core::worker::config::WorkerSyncConfig::default(),
+            },
+            HostKeyPolicy::default(),
+        );
+        if let Err(e) = mirror_local_services_to_worker(&svc_orch, &local_services) {
+            OutputHandler::print_warning(&format!(
+                "Backing service mirroring encountered an error (worker '{}' remains registered): {}",
+                name, e
+            ));
+        }
+    }
 
     if warmup_mode == WarmupMode::None || selected_indices.is_empty() {
         return Ok(());
     }
 
     // Execute warm-up steps (warn on partial failures without losing registration)
-    let mut warmed_images: HashSet<String> = HashSet::new();
+    let mut warmed_specs: HashSet<String> = HashSet::new();
     for &idx in &selected_indices {
         let proj = &discovered[idx];
         let proj_mgr = WorkspaceManager::new(proj.app_config.clone(), None);
@@ -1333,19 +2129,36 @@ fn execute_worker_add_interactive(
 
         let warm_res = run_async(async {
             let session = orch.connect().await?;
-            let (runtime, worker_os) = orch.query_worker_runtime_with_session(&session).await?;
+            let caps = orch.query_worker_capabilities_with_session(&session).await?;
 
-            // Build/pull each unique container image
+            // Warm each unique toolchain spec
             for (r_name, spec) in &proj.repo_specs {
-                if !warmed_images.insert(spec.image_tag.clone()) {
+                if !warmed_specs.insert(spec.spec_hash.clone()) {
                     continue;
                 }
                 println!();
+                let tools_label = spec
+                    .tools
+                    .iter()
+                    .map(|(k, v)| format!("{}@{}", k, v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 OutputHandler::print_info(&format!(
-                    "Warming image {} ({}) for {}/%{} on '{}'...",
-                    spec.image_tag, spec.base_image, proj.name, r_name, name
+                    "Warming toolchain ({}) for {}/%{} on '{}'...",
+                    if tools_label.is_empty() {
+                        "system packages"
+                    } else {
+                        &tools_label
+                    },
+                    proj.name,
+                    r_name,
+                    name
                 ));
-                orch.warm_image_with_session(&session, &runtime, spec)
+                let warm_cfg_path = format!(
+                    "{}/.ws-mise-warm/{}.toml",
+                    orch.resolved.config.remote_root, spec.spec_hash
+                );
+                orch.warm_toolchain_with_session(&session, &caps, &warm_cfg_path, spec)
                     .await?;
             }
 
@@ -1353,27 +2166,21 @@ fn execute_worker_add_interactive(
                 for ws_n in &proj.active_workspaces {
                     println!();
                     OutputHandler::print_info(&format!(
-                        "Syncing {}/@{} and starting warm container(s) on '{}'...",
+                        "Syncing {}/@{} and provisioning toolchains on '{}'...",
                         proj.name, ws_n, name
                     ));
                     let (remote_project_dir, _, _) = orch
                         .sync_workspace_with_session(&session, &proj_mgr, ws_n, None, false)
                         .await?;
-                    if let Ok((meta, _)) = proj_mgr.get_workspace_info(ws_n) {
-                        for r_name in meta.repositories.keys() {
-                            let _ = orch
-                                .ensure_repo_container_with_session(
-                                    &session,
-                                    &proj_mgr,
-                                    ws_n,
-                                    r_name,
-                                    &runtime,
-                                    &worker_os,
-                                    &remote_project_dir,
-                                )
-                                .await?;
-                        }
-                    }
+                    let _ = orch
+                        .ensure_workspace_toolchains_with_session(
+                            &session,
+                            &proj_mgr,
+                            ws_n,
+                            &caps,
+                            &remote_project_dir,
+                        )
+                        .await?;
                 }
             }
 

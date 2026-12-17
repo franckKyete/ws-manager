@@ -20,4 +20,5 @@ pub mod repo;
 pub mod service;
 pub mod setup;
 pub mod status;
+pub mod toolchain;
 pub mod worker;

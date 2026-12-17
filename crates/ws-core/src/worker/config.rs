@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::{Result, WSError};
-use crate::models::is_private_val;
+use crate::models::{is_private_val, InfraServiceConfig};
 
 pub const GLOBAL_WORKERS_FILENAME: &str = "workers.yml";
 pub const WORKER_HOST_FILENAME: &str = "worker-host.yml";
@@ -25,6 +25,14 @@ pub struct WorkerHostConfig {
     pub ssh_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise_bin: Option<String>,
+    #[serde(default)]
+    pub allow_sys_packages: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pkg_manager: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub services: HashMap<String, InfraServiceConfig>,
 }
 
 fn default_ssh_port() -> u16 {
@@ -39,8 +47,82 @@ impl Default for WorkerHostConfig {
             allowed_root: default_remote_root(),
             ssh_port: DEFAULT_SSH_PORT,
             container_runtime: None,
+            mise_bin: None,
+            allow_sys_packages: false,
+            pkg_manager: None,
+            services: HashMap::new(),
         }
     }
+}
+
+/// Detect `mise` binary on PATH or standard `~/.local/bin/mise`.
+pub fn detect_local_mise() -> Option<String> {
+    let mut candidates = vec!["mise".to_string()];
+    if let Some(home) = dirs::home_dir() {
+        let local_mise = home.join(".local").join("bin").join("mise");
+        if local_mise.is_file() {
+            candidates.insert(0, local_mise.to_string_lossy().to_string());
+        }
+    }
+    for bin in candidates {
+        if std::process::Command::new(&bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+/// Install `mise` into `~/.local/bin/mise` using the official user-space installer (no root required).
+pub fn install_local_mise() -> Result<String> {
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("curl -fsSL https://mise.run | sh")
+        .status()
+        .map_err(|e| WSError::Worker(format!("Failed to run mise installer: {}", e)))?;
+    if !status.success() {
+        return Err(WSError::Worker(format!(
+            "mise installer exited with status {}",
+            status
+        )));
+    }
+    detect_local_mise().ok_or_else(|| {
+        WSError::Worker(
+            "mise installer finished, but 'mise' binary was not found on PATH or ~/.local/bin/mise."
+                .to_string(),
+        )
+    })
+}
+
+/// Detect the local OS package manager (`apt`, `dnf`, `pacman`, `apk`).
+pub fn detect_local_pkg_manager() -> Option<String> {
+    for (bin, name) in [
+        ("apt-get", "apt"),
+        ("dnf", "dnf"),
+        ("pacman", "pacman"),
+        ("apk", "apk"),
+    ] {
+        if std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {} >/dev/null 2>&1", bin))
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Check if non-interactive `sudo -n true` succeeds on this host.
+pub fn check_passwordless_sudo() -> bool {
+    std::process::Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Detect a working local container runtime (`docker` or `podman`) usable without sudo.
@@ -459,6 +541,46 @@ pub fn remove_worker(name: &str) -> Result<bool> {
     Ok(removed)
 }
 
+pub fn set_default_worker(name: &str) -> Result<PathBuf> {
+    let mut file = load_global_workers()?;
+    if !file.workers.contains_key(name) {
+        let mut avail: Vec<&str> = file.workers.keys().map(|s| s.as_str()).collect();
+        avail.sort();
+        return Err(WSError::Config(format!(
+            "Worker '{}' not found. Configured workers: {}",
+            name,
+            if avail.is_empty() {
+                "none".to_string()
+            } else {
+                avail.join(", ")
+            }
+        )));
+    }
+    file.default_worker = Some(name.to_string());
+    save_global_workers(&file)
+}
+
+pub fn set_project_default_worker(project_root: &Path, name: &str) -> Result<PathBuf> {
+    let global = load_global_workers()?;
+    if !global.workers.contains_key(name) {
+        return Err(WSError::Config(format!(
+            "Worker '{}' not found in global workers config (~/.config/ws/workers.yml).",
+            name
+        )));
+    }
+    let path = project_root.join(PROJECT_WORKERS_REL_PATH);
+    let mut ov = load_project_override(project_root)?;
+    ov.default_worker = Some(name.to_string());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let yaml = serde_yaml::to_string(&ov).map_err(|e| {
+        WSError::Config(format!("Failed to serialize project workers override: {}", e))
+    })?;
+    fs::write(&path, yaml)?;
+    Ok(path)
+}
+
 pub fn validate_worker_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -492,16 +614,20 @@ pub fn strip_private_for_worker(
         // Strip inline private:/local: entries from top-level env
         strip_private_inline_from_env_key(root, "env");
 
+        // Merge top-level worker_env into top-level env (overrides local env on workers)
+        merge_worker_env_into_env(root);
+
         // Strip inline private:/local: entries from workspace.env
         if let Some(ws_val) = root.get_mut(serde_yaml::Value::String("workspace".to_string())) {
             if let Some(ws_map) = ws_val.as_mapping_mut() {
                 ws_map.remove(serde_yaml::Value::String("private".to_string()));
                 ws_map.remove(serde_yaml::Value::String("private_env".to_string()));
                 strip_private_inline_from_env_key(ws_map, "env");
+                merge_worker_env_into_env(ws_map);
             }
         }
 
-        // Strip private / private_env / inline private: from each repository
+        // Strip private / private_env / inline private: from each repository, merge repo worker_env
         if let Some(repos_val) =
             root.get_mut(serde_yaml::Value::String("repositories".to_string()))
         {
@@ -511,6 +637,7 @@ pub fn strip_private_for_worker(
                         repo_map.remove(serde_yaml::Value::String("private".to_string()));
                         repo_map.remove(serde_yaml::Value::String("private_env".to_string()));
                         strip_private_inline_from_env_key(repo_map, "env");
+                        merge_worker_env_into_env(repo_map);
                     }
                 }
             }
@@ -556,6 +683,25 @@ fn strip_private_inline_from_env_key(map: &mut serde_yaml::Mapping, key: &str) {
     }
 }
 
+fn merge_worker_env_into_env(map: &mut serde_yaml::Mapping) {
+    let Some(worker_env_val) = map.remove(serde_yaml::Value::String("worker_env".to_string()))
+    else {
+        return;
+    };
+    let Some(worker_env_map) = worker_env_val.as_mapping() else {
+        return;
+    };
+    let env_key = serde_yaml::Value::String("env".to_string());
+    let env_entry = map
+        .entry(env_key)
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    if let Some(env_map) = env_entry.as_mapping_mut() {
+        for (k, v) in worker_env_map {
+            env_map.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,8 +712,11 @@ mod tests {
 schema_version: 3
 env:
   NODE_ENV: development
+  DATABASE_URL: "postgresql://localhost:5432/local_db"
   LOCAL_ONLY: "private:/opt/local"
   INLINE_SECRET: "secret:my_secret"
+worker_env:
+  DATABASE_URL: "postgresql://127.0.0.1:5442/worker_db"
 secret:
   API_KEY: super_secret
 private:
@@ -580,6 +729,8 @@ repositories:
       PORT: "8080"
       CACHE_DIR: "local:/tmp/cache"
       DB_PASS: "secret:pg_pass"
+    worker_env:
+      PORT: "9090"
     private:
       LOCAL_FLAG: "1"
 "#;
@@ -601,6 +752,12 @@ repositories:
                 .and_then(|v| v.as_str()),
             Some("development")
         );
+        assert_eq!(
+            env.get(serde_yaml::Value::String("DATABASE_URL".to_string()))
+                .and_then(|v| v.as_str()),
+            Some("postgresql://127.0.0.1:5442/worker_db")
+        );
+        assert!(!root.contains_key(serde_yaml::Value::String("worker_env".to_string())));
         assert_eq!(
             env.get(serde_yaml::Value::String("INLINE_SECRET".to_string()))
                 .and_then(|v| v.as_str()),
@@ -638,6 +795,12 @@ repositories:
                 .get(serde_yaml::Value::String("DB_PASS".to_string()))
                 .and_then(|v| v.as_str()),
             Some("secret:pg_pass")
+        );
+        assert_eq!(
+            server_env
+                .get(serde_yaml::Value::String("PORT".to_string()))
+                .and_then(|v| v.as_str()),
+            Some("9090")
         );
     }
 
@@ -696,6 +859,10 @@ repositories:
             allowed_root: "~/ws-workers".to_string(),
             ssh_port: 2222,
             container_runtime: Some("docker".to_string()),
+            mise_bin: Some("/home/u/.local/bin/mise".to_string()),
+            allow_sys_packages: true,
+            pkg_manager: Some("apt".to_string()),
+            services: HashMap::new(),
         };
         save_worker_host_config(&path, &enabled_cfg).unwrap();
         let loaded = load_worker_host_config(&path).unwrap();

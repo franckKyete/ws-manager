@@ -32,6 +32,7 @@ use commands::repo::*;
 use commands::service::*;
 use commands::setup::*;
 use commands::status::*;
+use commands::toolchain::*;
 use commands::worker::*;
 use helpers::{normalize_cli_args, resolve_ws_and_repo_args};
 
@@ -92,6 +93,40 @@ fn main() {
     if let Commands::InternalWorkerDaemon(args) = command {
         if let Err(e) = execute_internal_worker_daemon(args.action) {
             eprintln!("{}", e);
+            process::exit(1);
+        }
+        return;
+    }
+    if let Commands::InternalWorkspaceDaemon {
+        workspace,
+        socket,
+        log_dir,
+        specs_file,
+    } = command
+    {
+        let raw = match std::fs::read_to_string(&specs_file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Failed to read daemon specs '{}': {}", specs_file.display(), e);
+                process::exit(1);
+            }
+        };
+        let _ = std::fs::remove_file(&specs_file);
+        let specs: Vec<ws_tui::ServiceSpec> = match serde_json::from_str(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Invalid daemon specs JSON: {}", e);
+                process::exit(1);
+            }
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(e) = rt.block_on(ws_tui::start_workspace_daemon(
+            workspace, specs, socket, log_dir,
+        )) {
+            eprintln!("Workspace daemon error: {}", e);
             process::exit(1);
         }
         return;
@@ -314,6 +349,20 @@ fn main() {
                         start_args.push(rf.clone());
                     }
                 }
+                let expose_lan = args.expose_lan || manager.config.workspace.expose_lan;
+                let client_lan_ip = if expose_lan || args.lan_ip.is_some() {
+                    Some(
+                        args.lan_ip
+                            .clone()
+                            .unwrap_or_else(|| ws_core::network::get_lan_ip(args.interface.as_deref())),
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref ip) = client_lan_ip {
+                    start_args.push("--lan-ip".to_string());
+                    start_args.push(ip.clone());
+                }
                 execute_remote_start(
                     &manager,
                     worker_opt,
@@ -321,7 +370,10 @@ fn main() {
                     &start_args,
                     args.daemon,
                     args.no_sync,
+                    args.no_watch,
                     mode.as_deref(),
+                    expose_lan,
+                    client_lan_ip.as_deref(),
                 )
             } else {
                 execute_start(
@@ -759,13 +811,15 @@ fn main() {
             }
         },
         Commands::Activity(args) => execute_activity(args.action),
+        Commands::Toolchain(args) => execute_toolchain_action(&manager, args.action),
         Commands::Worker(args) => execute_worker_action(&manager, args.action),
         Commands::Daemon { tick, action: _ } => execute_daemon(Some(tick)),
         Commands::Service { action } => dispatch_service_action(action),
         Commands::Completion { .. }
         | Commands::InternalComplete { .. }
         | Commands::InternalWorkerAgent
-        | Commands::InternalWorkerDaemon(_) => unreachable!(),
+        | Commands::InternalWorkerDaemon(_)
+        | Commands::InternalWorkspaceDaemon { .. } => unreachable!(),
     };
 
     if let Err(err) = result {

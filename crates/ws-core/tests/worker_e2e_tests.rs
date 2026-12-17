@@ -47,6 +47,10 @@ async fn test_agent_protocol_full_sync_and_pull_preserves_remote_cache() {
             allowed_root: remote_root.path().to_string_lossy().to_string(),
             ssh_port: 22,
             container_runtime: Some("docker".to_string()),
+            mise_bin: Some("/usr/local/bin/mise".to_string()),
+            allow_sys_packages: false,
+            pkg_manager: Some("apt".to_string()),
+            services: HashMap::new(),
         },
     )
     .unwrap();
@@ -346,6 +350,10 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
             allowed_root: key_dir.path().to_string_lossy().to_string(),
             ssh_port,
             container_runtime: Some("podman".to_string()),
+            mise_bin: Some("/home/u/.local/bin/mise".to_string()),
+            allow_sys_packages: true,
+            pkg_manager: Some("apt".to_string()),
+            services: HashMap::new(),
         },
     )
     .unwrap();
@@ -354,6 +362,8 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
         .unwrap();
     assert_eq!(report.worker_name, "testbox");
     assert_eq!(report.container_runtime, "podman");
+    assert_eq!(report.mise_bin, "/home/u/.local/bin/mise");
+    assert!(report.allow_sys_packages);
     assert!(report.cpus >= 1);
 
     let target = ResolvedSshTarget {
@@ -409,6 +419,7 @@ async fn test_russh_e2e_exec_agent_and_port_forward() {
             allowed_root: key_dir.path().to_string_lossy().to_string(),
             ssh_port,
             container_runtime: None,
+            ..Default::default()
         },
     )
     .unwrap();

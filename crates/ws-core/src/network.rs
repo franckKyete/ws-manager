@@ -179,6 +179,86 @@ pub fn is_port_available(port: u16) -> bool {
     TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
+pub fn is_port_available_on(bind_addr: &str, port: u16) -> bool {
+    TcpListener::bind((bind_addr, port)).is_ok()
+}
+
+/// Parse `WS_EXCLUDE_PORTS` (comma-separated list of ports busy on a remote peer/client)
+/// so workspace port allocation picks ports available on both machines.
+pub fn parse_excluded_ports_env() -> HashSet<u16> {
+    std::env::var("WS_EXCLUDE_PORTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| s.trim().parse::<u16>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Probe the candidate port windows for a workspace on the local machine (`bind_addr`)
+/// and return all ports that are currently busy locally (excluding `ignore_ports`, e.g.
+/// ports held by this workspace's own active tunnel that will be restarted).
+pub fn probe_local_busy_ports(
+    repositories: &HashMap<String, crate::models::RepoConfig>,
+    slot: u16,
+    bind_addr: &str,
+    ignore_ports: &HashSet<u16>,
+) -> Vec<u16> {
+    let mut candidates: Vec<u16> = Vec::new();
+    let mut seen: HashSet<u16> = HashSet::new();
+    let mut global_port_idx = 0u16;
+
+    let mut sorted_repos: Vec<_> = repositories.keys().cloned().collect();
+    sorted_repos.sort();
+
+    for r_name in sorted_repos {
+        let repo_cfg = &repositories[&r_name];
+        let mut ports_dict: HashMap<String, u16> = HashMap::new();
+        if !repo_cfg.ports.is_empty() {
+            ports_dict = repo_cfg.ports.clone();
+        } else if let Some(p) = repo_cfg.port {
+            ports_dict.insert("default".to_string(), p);
+        } else {
+            ports_dict.insert("default".to_string(), 0);
+        }
+
+        let mut sorted_labels: Vec<_> = ports_dict.keys().cloned().collect();
+        sorted_labels.sort();
+
+        for port_label in &sorted_labels {
+            let b_port = ports_dict[port_label];
+            let preferred = if b_port > 0 {
+                b_port.saturating_add(slot.saturating_mul(10))
+            } else {
+                8000u16
+                    .saturating_add(slot.saturating_mul(10))
+                    .saturating_add(global_port_idx)
+            };
+            global_port_idx = global_port_idx.saturating_add(1);
+
+            for offset in 0..50u16 {
+                let p = preferred.saturating_add(offset);
+                if p > 0 && seen.insert(p) {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+
+    let mut busy = Vec::new();
+    for p in candidates {
+        if ignore_ports.contains(&p) {
+            continue;
+        }
+        if !is_port_available_on(bind_addr, p) {
+            busy.push(p);
+        }
+    }
+    busy.sort_unstable();
+    busy
+}
+
 pub fn find_next_free_port(start_port: u16, max_attempts: u16) -> u16 {
     for port in start_port..(start_port.saturating_add(max_attempts)) {
         if is_port_available(port) {
@@ -212,8 +292,44 @@ pub fn allocate_workspace_ports(
     slot: u16,
     recorded_leases: Option<&HashMap<String, serde_json::Value>>,
 ) -> (HashMap<String, u16>, bool) {
+    allocate_workspace_ports_inner(repositories, slot, recorded_leases, true)
+}
+
+/// Allocate workspace ports, optionally skipping live socket probing for already-recorded leases
+/// (used when the workspace daemon is already running so its own open sockets don't trigger a shift).
+pub fn allocate_workspace_ports_preserving_active(
+    repositories: &HashMap<String, crate::models::RepoConfig>,
+    slot: u16,
+    recorded_leases: Option<&HashMap<String, serde_json::Value>>,
+) -> (HashMap<String, u16>, bool) {
+    allocate_workspace_ports_inner(repositories, slot, recorded_leases, false)
+}
+
+fn allocate_workspace_ports_inner(
+    repositories: &HashMap<String, crate::models::RepoConfig>,
+    slot: u16,
+    recorded_leases: Option<&HashMap<String, serde_json::Value>>,
+    probe_recorded: bool,
+) -> (HashMap<String, u16>, bool) {
+    let external_excluded = parse_excluded_ports_env();
+    allocate_workspace_ports_with_excluded(
+        repositories,
+        slot,
+        recorded_leases,
+        probe_recorded,
+        &external_excluded,
+    )
+}
+
+pub fn allocate_workspace_ports_with_excluded(
+    repositories: &HashMap<String, crate::models::RepoConfig>,
+    slot: u16,
+    recorded_leases: Option<&HashMap<String, serde_json::Value>>,
+    probe_recorded: bool,
+    external_excluded: &HashSet<u16>,
+) -> (HashMap<String, u16>, bool) {
     let mut allocated: HashMap<String, u16> = HashMap::new();
-    let mut used_ports: HashSet<u16> = HashSet::new();
+    let mut used_ports: HashSet<u16> = external_excluded.clone();
     let mut has_shifted = false;
     let mut global_port_idx = 0u16;
 
@@ -242,8 +358,19 @@ pub fn allocate_workspace_ports(
             if let Some(leases) = recorded_leases {
                 if let Some(val) = leases.get(&r_name) {
                     if let Some(map) = val.as_object() {
-                        if let Some(pv) = map.get(port_label).and_then(|v| v.as_u64()) {
+                        if let Some(pv) = map
+                            .get("ports")
+                            .and_then(|p| p.as_object())
+                            .and_then(|pm| pm.get(port_label))
+                            .and_then(|v| v.as_u64())
+                        {
                             rec_port = Some(pv as u16);
+                        } else if let Some(pv) = map.get(port_label).and_then(|v| v.as_u64()) {
+                            rec_port = Some(pv as u16);
+                        } else if sub_idx == 0 {
+                            if let Some(pv) = map.get("port").and_then(|v| v.as_u64()) {
+                                rec_port = Some(pv as u16);
+                            }
                         }
                     } else if sub_idx == 0 {
                         if let Some(pv) = val.as_u64() {
@@ -270,7 +397,11 @@ pub fn allocate_workspace_ports(
             };
             global_port_idx = global_port_idx.saturating_add(1);
 
-            let live_port = find_available_port(preferred, 50, &used_ports);
+            let live_port = if !probe_recorded && rec_port.is_some() {
+                preferred
+            } else {
+                find_available_port(preferred, 50, &used_ports)
+            };
 
             if let Some(rp) = rec_port {
                 if live_port != rp {
@@ -313,5 +444,63 @@ mod tests {
         assert!(is_virtual_docker_ip("172.17.0.1"));
         assert!(is_virtual_docker_ip("172.20.0.5"));
         assert!(!is_virtual_docker_ip("192.168.1.5"));
+    }
+
+    #[test]
+    fn test_allocate_workspace_ports_skips_externally_excluded_ports() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut repos = HashMap::new();
+        repos.insert(
+            "api".to_string(),
+            crate::models::RepoConfig {
+                port: Some(base_port),
+                ..Default::default()
+            },
+        );
+
+        let mut excluded = HashSet::new();
+        excluded.insert(base_port);
+
+        let (allocated, _) =
+            allocate_workspace_ports_with_excluded(&repos, 0, None, true, &excluded);
+        let chosen = allocated["api"];
+        assert_ne!(chosen, base_port, "allocated port must skip client-busy port");
+        assert!(chosen > base_port);
+    }
+
+    #[test]
+    fn test_preserving_active_reads_nested_services_json_ports() {
+        // Bind a real socket so probing would shift if recorded leases weren't parsed properly
+        let busy = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let active_port = busy.local_addr().unwrap().port();
+
+        let mut repos = HashMap::new();
+        repos.insert(
+            "mobile".to_string(),
+            crate::models::RepoConfig {
+                ..Default::default()
+            },
+        );
+
+        let mut leases = HashMap::new();
+        leases.insert(
+            "mobile".to_string(),
+            serde_json::json!({
+                "port": active_port,
+                "ports": {
+                    "default": active_port,
+                    "0": active_port
+                }
+            }),
+        );
+
+        let (allocated, shifted) =
+            allocate_workspace_ports_preserving_active(&repos, 5, Some(&leases));
+        assert_eq!(allocated["mobile"], active_port);
+        assert!(!shifted);
+        drop(busy);
     }
 }

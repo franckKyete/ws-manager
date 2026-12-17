@@ -20,12 +20,20 @@ pub struct PortForwardSpec {
     pub local_port: u16,
 }
 
+fn default_bind_addr() -> String {
+    "127.0.0.1".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelState {
     pub worker: String,
     pub workspace: String,
     pub pid: u32,
     pub started_at: String,
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<String>,
     pub forwards: Vec<PortForwardSpec>,
 }
 
@@ -154,6 +162,14 @@ pub fn stop_tunnel(workspace_dir: &Path, worker_name: &str) -> bool {
     let path = tunnel_state_path(workspace_dir, worker_name);
     if let Some(st) = get_active_tunnel(workspace_dir, worker_name) {
         terminate_pid(st.pid);
+        // Wait briefly for the old tunnel daemon to exit and release its bound sockets
+        // so a subsequent 1:1 mirrored tunnel can immediately re-bind the same ports.
+        for _ in 0..40 {
+            if !is_pid_alive(st.pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         let _ = fs::remove_file(&path);
         true
     } else {
@@ -181,16 +197,26 @@ pub fn parse_services_json_ports(services_json: &str) -> Vec<PortForwardSpec> {
     };
 
     for (svc_name, svc_val) in services {
+        let mut seen_ports = std::collections::HashSet::new();
         if let Some(ports_map) = svc_val.get("ports").and_then(|p| p.as_object()) {
             if !ports_map.is_empty() {
-                for (port_name, port_val) in ports_map {
+                // Prefer named ports / "default" over numeric aliases like "0" when deduplicating
+                let mut entries: Vec<(&String, &serde_json::Value)> = ports_map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| {
+                    let a_num = a.chars().all(|c| c.is_ascii_digit());
+                    let b_num = b.chars().all(|c| c.is_ascii_digit());
+                    a_num.cmp(&b_num).then_with(|| a.cmp(b))
+                });
+                for (port_name, port_val) in entries {
                     if let Some(p) = port_val.as_u64().and_then(|n| u16::try_from(n).ok()) {
-                        specs.push(PortForwardSpec {
-                            service: svc_name.clone(),
-                            port_name: port_name.clone(),
-                            remote_port: p,
-                            local_port: p,
-                        });
+                        if seen_ports.insert(p) {
+                            specs.push(PortForwardSpec {
+                                service: svc_name.clone(),
+                                port_name: port_name.clone(),
+                                remote_port: p,
+                                local_port: p,
+                            });
+                        }
                     }
                 }
                 continue;
@@ -201,12 +227,14 @@ pub fn parse_services_json_ports(services_json: &str) -> Vec<PortForwardSpec> {
             .and_then(|v| v.as_u64())
             .and_then(|n| u16::try_from(n).ok())
         {
-            specs.push(PortForwardSpec {
-                service: svc_name.clone(),
-                port_name: "default".to_string(),
-                remote_port: p,
-                local_port: p,
-            });
+            if seen_ports.insert(p) {
+                specs.push(PortForwardSpec {
+                    service: svc_name.clone(),
+                    port_name: "default".to_string(),
+                    remote_port: p,
+                    local_port: p,
+                });
+            }
         }
     }
     specs.sort_by(|a, b| a.service.cmp(&b.service).then(a.remote_port.cmp(&b.remote_port)));
@@ -220,6 +248,8 @@ pub fn spawn_detached_tunnel(
     workspace_name: &str,
     worker_name: &str,
     forwards: &[PortForwardSpec],
+    bind_addr: &str,
+    lan_ip: Option<&str>,
 ) -> Result<TunnelState> {
     stop_tunnel(workspace_dir, worker_name);
 
@@ -249,7 +279,12 @@ pub fn spawn_detached_tunnel(
         .arg(worker_name)
         .arg("--forwards")
         .arg(&forwards_json)
-        .stdin(Stdio::null())
+        .arg("--bind")
+        .arg(bind_addr);
+    if let Some(ip) = lan_ip {
+        cmd.arg("--lan-ip").arg(ip);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
 
@@ -304,6 +339,8 @@ pub async fn run_tunnel_daemon(
     workspace_name: &str,
     worker_name: &str,
     forwards: Vec<PortForwardSpec>,
+    bind_addr: &str,
+    lan_ip: Option<String>,
 ) -> Result<()> {
     let resolved: ResolvedWorker = resolve_worker(project_root, Some(worker_name))?;
     let ssh_target = resolve_ssh_target(&resolved.config)?;
@@ -313,26 +350,28 @@ pub async fn run_tunnel_daemon(
     let mut tasks = Vec::new();
 
     for spec in forwards {
-        let mut chosen_port = spec.local_port;
-        let bound = match session
-            .forward_local_port(chosen_port, "127.0.0.1".to_string(), spec.remote_port)
+        // Strict 1:1 port mirroring: local port must match remote port so SERVICE_URL /
+        // SERVICE_URL_LAN / OAuth / CORS URLs stay consistent across both machines.
+        let bound = session
+            .forward_local_port_on(
+                bind_addr,
+                spec.remote_port,
+                "127.0.0.1".to_string(),
+                spec.remote_port,
+            )
             .await
-        {
-            Ok(b) => b,
-            Err(_) => {
-                // Port busy locally — fall back to OS-assigned free port
-                session
-                    .forward_local_port(0, "127.0.0.1".to_string(), spec.remote_port)
-                    .await?
-            }
-        };
-        chosen_port = bound.0;
+            .map_err(|e| {
+                WSError::Worker(format!(
+                    "Failed to mirror remote port :{} for %{} locally on {}:{} ({}). Stop the conflicting local process or restart the remote workspace.",
+                    spec.remote_port, spec.service, bind_addr, spec.remote_port, e
+                ))
+            })?;
         tasks.push(bound.1);
         bound_forwards.push(PortForwardSpec {
             service: spec.service,
             port_name: spec.port_name,
             remote_port: spec.remote_port,
-            local_port: chosen_port,
+            local_port: bound.0,
         });
     }
 
@@ -341,6 +380,8 @@ pub async fn run_tunnel_daemon(
         workspace: workspace_name.to_string(),
         pid: std::process::id(),
         started_at: get_iso_timestamp(),
+        bind_addr: bind_addr.to_string(),
+        lan_ip,
         forwards: bound_forwards,
     };
     let meta_dir = workers_meta_dir(workspace_dir);

@@ -1,7 +1,7 @@
 pub mod agent;
 pub mod config;
-pub mod container;
 pub mod protocol;
+pub mod services;
 pub mod ssh;
 pub mod ssh_config;
 pub mod sync;
@@ -15,24 +15,31 @@ use std::time::Instant;
 
 use crate::errors::{Result, WSError};
 use crate::output::OutputHandler;
+use crate::toolchain::{
+    analyze_failure, build_mise_exec_cmd, build_mise_install_script, build_sys_pkg_install_script,
+    build_sys_pkg_missing_check_script, collect_repo_commands, format_failure_hints,
+    format_manual_install_command, render_mise_toml, resolve_toolchain_spec, PkgManager,
+    ResolvedToolchainEntry, ResolvedToolchainSpec, ToolchainRegistry,
+    TOOLCHAINS_REGISTRY_REL_PATH,
+};
 use crate::worker::config::{
     resolve_worker, strip_private_for_worker, validate_worker_name, ResolvedWorker, WorkerConfig,
-    WorkerSyncConfig,
+    WorkerHostConfig, WorkerSyncConfig,
 };
-use crate::worker::container::{
-    build_container_check_cmd, build_container_cleanup_cmd, build_container_exec_cmd,
-    build_container_start_script, build_image_ensure_script, container_name,
-    estimate_base_image_mb, estimate_packages_mb, parse_manifest_size_or_digest,
-    resolve_container_spec, rust_arch_to_oci, ImageSizeEstimate, ResolvedContainerSpec,
+use crate::worker::services::{
+    build_service_ensure_script, build_workspace_services_cleanup_cmd, merge_scoped_services,
+    parse_bound_port_from_output, parse_external_url_host_port, service_container_name,
+    InfraRegistry, ResolvedInfraEndpoint, ServiceScope, INFRA_REGISTRY_REL_PATH,
 };
 use crate::worker::protocol::AgentResponse;
 use crate::worker::ssh::{shell_escape, HostKeyPolicy, SshSession, REMOTE_PATH_EXPORT};
 use crate::worker::ssh_config::resolve_ssh_target;
 use crate::worker::sync::{AgentConnection, SyncStats};
 use crate::worker::tunnel::{
-    parse_services_json_ports, record_mirrored_worker, spawn_detached_tunnel, stop_tunnel,
-    PortForwardSpec, TunnelState,
+    get_active_tunnel, parse_services_json_ports, record_mirrored_worker, spawn_detached_tunnel,
+    stop_tunnel, PortForwardSpec, TunnelState,
 };
+use crate::worker::watch::{spawn_detached_watch, stop_watch, WatchState};
 use crate::WorkspaceManager;
 
 #[derive(Debug, Clone)]
@@ -48,6 +55,19 @@ pub struct WorkerStatusReport {
     pub mem_free_mb: u64,
     pub disk_free_gb: u64,
     pub container_runtime: String,
+    pub mise_bin: String,
+    pub pkg_manager: String,
+    pub allow_sys_packages: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerCapabilities {
+    pub os: String,
+    pub arch: String,
+    pub container_runtime: String,
+    pub mise_bin: String,
+    pub pkg_manager: String,
+    pub allow_sys_packages: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +143,9 @@ impl WorkerOrchestrator {
                 mem_free_mb,
                 disk_free_gb,
                 container_runtime,
+                mise_bin,
+                pkg_manager,
+                allow_sys_packages,
             } => Ok(WorkerStatusReport {
                 worker_name: self.resolved.name.clone(),
                 host: self.resolved.config.host.clone(),
@@ -135,6 +158,9 @@ impl WorkerOrchestrator {
                 mem_free_mb,
                 disk_free_gb,
                 container_runtime,
+                mise_bin,
+                pkg_manager,
+                allow_sys_packages,
             }),
             other => Err(WSError::Worker(format!(
                 "Unexpected status response: {:?}",
@@ -291,6 +317,22 @@ impl WorkerOrchestrator {
                     .await?;
             }
 
+            // Also sync project-level scripts/ directory so ${SCRIPTS_DIR} hooks work remotely
+            let scripts_local = manager.config.project_root.join("scripts");
+            if scripts_local.is_dir() {
+                let _ = agent
+                    .sync_directory_with_progress(
+                        &scripts_local,
+                        "scripts",
+                        &[],
+                        &[],
+                        false,
+                        true,
+                        None,
+                    )
+                    .await?;
+            }
+
             let bare_excludes = vec!["worktrees".to_string(), "worktrees/**".to_string()];
             for repo_name in meta.repositories.keys() {
                 if let Some(repo_cfg) = manager.config.repositories.get(repo_name) {
@@ -390,6 +432,34 @@ impl WorkerOrchestrator {
             .ensure_project(&self.resolved.project_name, &self.resolved.config.remote_root)
             .await?;
 
+        // Keep ws-project.yml and project-level scripts/ in sync on every workspace sync
+        let config_path = manager
+            .config
+            .config_file_path
+            .clone()
+            .unwrap_or_else(|| manager.config.project_root.join("ws-project.yml"));
+        if config_path.is_file() {
+            let raw = fs::read_to_string(&config_path)?;
+            let sanitized = strip_private_for_worker(&raw, &self.resolved.config.env)?;
+            agent
+                .push_single_file("", "ws-project.yml", sanitized.into_bytes(), 0o644)
+                .await?;
+        }
+        let scripts_local = manager.config.project_root.join("scripts");
+        if scripts_local.is_dir() {
+            let _ = agent
+                .sync_directory_with_progress(
+                    &scripts_local,
+                    "scripts",
+                    &[],
+                    &[],
+                    false,
+                    true,
+                    None,
+                )
+                .await?;
+        }
+
         let mut total = SyncStats::default();
         for (repo_name, repo_state) in &meta.repositories {
             if let Some(filter) = repos_filter {
@@ -469,8 +539,12 @@ impl WorkerOrchestrator {
         agent
             .ensure_project(&self.resolved.project_name, &self.resolved.config.remote_root)
             .await?;
+        let label = match repo {
+            Some(r) => format!("%{}", r),
+            None => format!("@{}", ws_name),
+        };
         let res = agent
-            .pull_paths(&remote_root_rel, &local_dest_dir, paths)
+            .pull_paths_with_progress(&remote_root_rel, &local_dest_dir, paths, Some(&label))
             .await?;
         agent.shutdown().await;
         Ok(res)
@@ -503,14 +577,18 @@ impl WorkerOrchestrator {
     }
 
     /// Start services on the worker detached, read remote `.ws/services.json`,
-    /// spawn the local SSH port-forwarding tunnel daemon, and return the active `TunnelState`.
+    /// spawn the local SSH port-forwarding tunnel daemon and live file-sync watcher,
+    /// and return the active `TunnelState` and `WatchState`.
     pub async fn start_remote_services(
         &self,
         manager: &WorkspaceManager,
         ws_name: &str,
         start_ws_args: &[String],
         no_sync: bool,
-    ) -> Result<(String, Option<TunnelState>)> {
+        no_watch: bool,
+        expose_lan: bool,
+        client_lan_ip: Option<&str>,
+    ) -> Result<(String, Option<TunnelState>, Option<WatchState>)> {
         let (_, ws_dir) = manager.get_workspace_info(ws_name)?;
         let session = self.connect().await?;
 
@@ -524,12 +602,67 @@ impl WorkerOrchestrator {
             dir
         };
 
+        // Ensure backing services (Docker/Podman) and mise toolchains are ready before `ws start -d`
+        if let Ok(caps) = self.query_worker_capabilities_with_session(&session).await {
+            if !caps.container_runtime.is_empty() {
+                let _ = self
+                    .ensure_workspace_services_with_session(
+                        &session,
+                        manager,
+                        ws_name,
+                        &caps.container_runtime,
+                        &remote_project_dir,
+                    )
+                    .await?;
+            }
+            if !caps.mise_bin.is_empty() {
+                let _ = self
+                    .ensure_workspace_toolchains_with_session(
+                        &session,
+                        manager,
+                        ws_name,
+                        &caps,
+                        &remote_project_dir,
+                    )
+                    .await?;
+            }
+        }
+
+        // Probe candidate ports locally so the remote worker allocates ports free on BOTH machines
+        // (1:1 mirrored ports). Exclude ports held by this workspace's own active tunnel since
+        // `spawn_detached_tunnel` stops it before re-binding.
+        let bind_addr = if expose_lan { "0.0.0.0" } else { "127.0.0.1" };
+        let own_tunnel_ports: std::collections::HashSet<u16> =
+            get_active_tunnel(&ws_dir, &self.resolved.name)
+                .map(|ts| ts.forwards.iter().map(|f| f.local_port).collect())
+                .unwrap_or_default();
+        let slot = crate::env::EnvEngine::get_workspace_slot(
+            &manager.config.workspaces_dir,
+            ws_name,
+        );
+        let local_busy_ports = crate::network::probe_local_busy_ports(
+            &manager.config.repositories,
+            slot,
+            bind_addr,
+            &own_tunnel_ports,
+        );
+
         // Always start detached on the worker so the daemon survives SSH detach
         let mut remote_args = start_ws_args.to_vec();
         if !remote_args.iter().any(|a| a == "-d" || a == "--daemon") {
             remote_args.push("-d".to_string());
         }
-        let start_cmd = self.build_remote_ws_cmd(&remote_project_dir, &remote_args);
+        let base_start_cmd = self.build_remote_ws_cmd(&remote_project_dir, &remote_args);
+        let start_cmd = if local_busy_ports.is_empty() {
+            base_start_cmd
+        } else {
+            let csv = local_busy_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("export WS_EXCLUDE_PORTS={}; {}", csv, base_start_cmd)
+        };
         let rc = session.exec_streaming(&start_cmd, false).await?;
         if rc != 0 {
             session.close().await;
@@ -549,6 +682,7 @@ impl WorkerOrchestrator {
         session.close().await;
 
         let forwards: Vec<PortForwardSpec> = parse_services_json_ports(&services_json);
+        let tunnel_lan_ip = if expose_lan { client_lan_ip } else { None };
         let tunnel_state = if !forwards.is_empty() {
             Some(spawn_detached_tunnel(
                 &manager.config.project_root,
@@ -556,12 +690,35 @@ impl WorkerOrchestrator {
                 ws_name,
                 &self.resolved.name,
                 &forwards,
+                bind_addr,
+                tunnel_lan_ip,
             )?)
         } else {
             None
         };
 
-        Ok((remote_project_dir, tunnel_state))
+        let watch_state = if !no_watch {
+            match spawn_detached_watch(
+                &manager.config.project_root,
+                &ws_dir,
+                ws_name,
+                &self.resolved.name,
+                !no_sync,
+            ) {
+                Ok(ws) => Some(ws),
+                Err(e) => {
+                    crate::output::OutputHandler::print_warning(&format!(
+                        "Live file-sync watcher could not start (services are still running): {}",
+                        e
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok((remote_project_dir, tunnel_state, watch_state))
     }
 
     pub async fn stop_remote_services(
@@ -571,6 +728,7 @@ impl WorkerOrchestrator {
     ) -> Result<()> {
         let (_, ws_dir) = manager.get_workspace_info(ws_name)?;
         stop_tunnel(&ws_dir, &self.resolved.name);
+        stop_watch(&ws_dir, &self.resolved.name);
 
         let session = self.connect().await?;
         let stream = session
@@ -613,7 +771,7 @@ impl WorkerOrchestrator {
                 let rm_cmd = format!(
                     "{} && {}",
                     REMOTE_PATH_EXPORT,
-                    build_container_cleanup_cmd(
+                    build_workspace_services_cleanup_cmd(
                         &container_runtime,
                         &self.resolved.project_name,
                         ws_name
@@ -639,10 +797,10 @@ impl WorkerOrchestrator {
         Ok(())
     }
 
-    pub async fn query_worker_runtime_with_session(
+    pub async fn query_worker_capabilities_with_session(
         &self,
         session: &SshSession,
-    ) -> Result<(String, String)> {
+    ) -> Result<WorkerCapabilities> {
         let stream = session
             .open_agent_stream(&self.resolved.config.ws_bin)
             .await?;
@@ -654,17 +812,20 @@ impl WorkerOrchestrator {
         match sys {
             AgentResponse::SystemStatus {
                 os,
+                arch,
                 container_runtime,
+                mise_bin,
+                pkg_manager,
+                allow_sys_packages,
                 ..
-            } => {
-                if container_runtime.trim().is_empty() {
-                    return Err(WSError::Worker(format!(
-                        "Worker '{}' has no container runtime configured. Run 'ws worker enable' on the worker (requires docker or podman).",
-                        self.resolved.name
-                    )));
-                }
-                Ok((container_runtime, os))
-            }
+            } => Ok(WorkerCapabilities {
+                os,
+                arch,
+                container_runtime,
+                mise_bin,
+                pkg_manager,
+                allow_sys_packages,
+            }),
             other => Err(WSError::Worker(format!(
                 "Unexpected SystemStatus response: {:?}",
                 other
@@ -672,269 +833,449 @@ impl WorkerOrchestrator {
         }
     }
 
-    /// Probe the cached or estimated download size of a container image on the worker
-    /// without pulling any layers.
-    pub async fn probe_image_size_with_session(
+    /// Ensure OS system packages declared/detected in `spec` are installed on the worker
+    /// (when `caps.allow_sys_packages` is true), or emit a clear manual install warning.
+    pub async fn ensure_sys_packages_with_session(
         &self,
         session: &SshSession,
-        runtime: &str,
-        worker_arch: &str,
-        spec: &ResolvedContainerSpec,
-    ) -> ImageSizeEstimate {
-        let rt = shell_escape(runtime);
-        let pkg_est_mb = estimate_packages_mb(&spec.packages);
-
-        // 1. Already built/cached on worker?
-        let check_built = format!(
-            "{} && {} image inspect -f '{{{{.Size}}}}' {} 2>/dev/null",
-            REMOTE_PATH_EXPORT,
-            rt,
-            shell_escape(&spec.image_tag)
-        );
-        if let Ok((0, out, _)) = session.exec_capture(&check_built).await {
-            if let Ok(bytes) = out.trim().parse::<u64>() {
-                return ImageSizeEstimate::Cached { bytes };
-            }
-        }
-
-        // Custom dockerfile without a registry base image
-        if spec.base_image.starts_with("dockerfile:") {
-            return ImageSizeEstimate::Heuristic {
-                est_mb: 150 + pkg_est_mb,
-            };
-        }
-
-        // 2. Base image already cached locally on worker?
-        let candidates: Vec<&str> = match spec.fallback_base_image.as_deref() {
-            Some(fb) => vec![spec.base_image.as_str(), fb],
-            None => vec![spec.base_image.as_str()],
-        };
-        for base in &candidates {
-            let check_base = format!(
-                "{} && {} image inspect -f '{{{{.Size}}}}' {} 2>/dev/null",
-                REMOTE_PATH_EXPORT,
-                rt,
-                shell_escape(base)
-            );
-            if let Ok((0, out, _)) = session.exec_capture(&check_base).await {
-                if let Ok(base_bytes) = out.trim().parse::<u64>() {
-                    return ImageSizeEstimate::BaseCached {
-                        base_bytes,
-                        pkg_est_mb,
-                    };
-                }
-            }
-        }
-
-        // 3. Query OCI manifest (tiny JSON, zero layer download)
-        let oci_arch = rust_arch_to_oci(worker_arch);
-        for base in &candidates {
-            let manifest_cmd = format!(
-                "{} && {} manifest inspect {} 2>/dev/null",
-                REMOTE_PATH_EXPORT,
-                rt,
-                shell_escape(base)
-            );
-            if let Ok((0, out, _)) = session.exec_capture(&manifest_cmd).await {
-                let (size_opt, digest_opt) = parse_manifest_size_or_digest(&out, oci_arch);
-                if let Some(compressed_bytes) = size_opt {
-                    return ImageSizeEstimate::RegistryDownload {
-                        compressed_bytes,
-                        pkg_est_mb,
-                    };
-                }
-                if let Some(digest) = digest_opt {
-                    let repo_prefix = base.split(':').next().unwrap_or(base);
-                    let pinned = format!("{}@{}", repo_prefix, digest);
-                    let sub_cmd = format!(
-                        "{} && {} manifest inspect {} 2>/dev/null",
-                        REMOTE_PATH_EXPORT,
-                        rt,
-                        shell_escape(&pinned)
-                    );
-                    if let Ok((0, sub_out, _)) = session.exec_capture(&sub_cmd).await {
-                        if let (Some(compressed_bytes), _) =
-                            parse_manifest_size_or_digest(&sub_out, oci_arch)
-                        {
-                            return ImageSizeEstimate::RegistryDownload {
-                                compressed_bytes,
-                                pkg_est_mb,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Fallback heuristic
-        ImageSizeEstimate::Heuristic {
-            est_mb: estimate_base_image_mb(&spec.base_image) + pkg_est_mb,
-        }
-    }
-
-    /// Pre-build/pull a resolved container image on the worker (used during `ws worker add` warm-up).
-    pub async fn warm_image_with_session(
-        &self,
-        session: &SshSession,
-        runtime: &str,
-        spec: &ResolvedContainerSpec,
+        caps: &WorkerCapabilities,
+        spec: &ResolvedToolchainSpec,
     ) -> Result<()> {
-        let script = format!(
+        if spec.system_packages.is_empty() {
+            return Ok(());
+        }
+        let Some(pm) = PkgManager::from_str_opt(&caps.pkg_manager) else {
+            return Ok(());
+        };
+
+        let check_script = format!(
             "{} && {}",
             REMOTE_PATH_EXPORT,
-            build_image_ensure_script(runtime, spec)
+            build_sys_pkg_missing_check_script(pm, &spec.system_packages)
         );
-        let rc = session.exec_streaming(&script, false).await?;
+        let (_, missing_out, _) = session.exec_capture(&check_script).await?;
+        let missing: Vec<String> = missing_out
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        if caps.allow_sys_packages {
+            OutputHandler::print_info(&format!(
+                "Installing {} OS package(s) on '{}' ({}): {}...",
+                missing.len(),
+                self.resolved.name,
+                pm.as_str(),
+                missing.join(", ")
+            ));
+            let install_script = format!(
+                "{} && {}",
+                REMOTE_PATH_EXPORT,
+                build_sys_pkg_install_script(pm, &spec.system_packages)
+            );
+            let rc = session.exec_streaming(&install_script, false).await?;
+            if rc != 0 {
+                let manual = format_manual_install_command(pm, &missing);
+                return Err(WSError::Worker(format!(
+                    "Failed to install OS packages on '{}' (exit {}). Ensure passwordless sudo is configured or run manually on the worker:\n  {}",
+                    self.resolved.name, rc, manual
+                )));
+            }
+        } else {
+            let manual = format_manual_install_command(pm, &missing);
+            OutputHandler::print_warning(&format!(
+                "Worker '{}' is missing OS package(s) ({}) and does not have --allow-sys-packages enabled.\n  Run on the worker: {}\n  (Or re-run 'ws worker enable --allow-sys-packages' on the worker.)",
+                self.resolved.name,
+                missing.join(", "),
+                manual
+            ));
+        }
+        Ok(())
+    }
+
+    /// Warm a resolved toolchain spec on the worker (used during `ws worker add` warm-up).
+    pub async fn warm_toolchain_with_session(
+        &self,
+        session: &SshSession,
+        caps: &WorkerCapabilities,
+        remote_config_path: &str,
+        spec: &ResolvedToolchainSpec,
+    ) -> Result<()> {
+        self.ensure_sys_packages_with_session(session, caps, spec)
+            .await?;
+
+        if spec.tools.is_empty() {
+            return Ok(());
+        }
+        if caps.mise_bin.trim().is_empty() {
+            return Err(WSError::Worker(format!(
+                "Worker '{}' has no 'mise' binary configured. Re-run 'ws worker enable' on the worker.",
+                self.resolved.name
+            )));
+        }
+
+        let toml = render_mise_toml(spec);
+        let b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            toml.as_bytes(),
+        );
+        let parent_dir = std::path::Path::new(remote_config_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or(".");
+        let write_cmd = format!(
+            "mkdir -p {} && printf '%s' {} | base64 -d > {}",
+            shell_escape(parent_dir),
+            shell_escape(&b64),
+            shell_escape(remote_config_path)
+        );
+        let (wrc, _, werr) = session.exec_capture(&write_cmd).await?;
+        if wrc != 0 {
+            return Err(WSError::Worker(format!(
+                "Failed to write remote mise config '{}': {}",
+                remote_config_path,
+                werr.trim()
+            )));
+        }
+
+        let install_script = format!(
+            "{} && {}",
+            REMOTE_PATH_EXPORT,
+            build_mise_install_script(
+                &caps.mise_bin,
+                remote_config_path,
+                &spec.spec_hash,
+                &spec.php_extensions,
+            )
+        );
+        let rc = session.exec_streaming(&install_script, false).await?;
         if rc != 0 {
             return Err(WSError::Worker(format!(
-                "Failed to build/pull container image '{}' ({}) on '{}' (exit {})",
-                spec.image_tag, spec.base_image, self.resolved.name, rc
+                "Failed to install mise toolchain on '{}' (exit {})",
+                self.resolved.name, rc
             )));
         }
         Ok(())
     }
 
-    /// Ensure the warm container for `(ws_name, repo_name)` is running on the worker.
-    /// If not running (or image hash changed), prints a startup notice, builds/pulls the image
-    /// if missing, and starts the container before returning its name.
-    pub async fn ensure_repo_container_with_session(
+    /// Ensure `mise` toolchains + required OS packages for every repository in `ws_name` and
+    /// persist `workspaces/<ws>/.ws/toolchains.json` on the worker so remote `ws lifecycle`,
+    /// `ws setup`, `ws launch`, `ws exec`, and `ws shell` run inside the mirrored toolchain.
+    pub async fn ensure_workspace_toolchains_with_session(
         &self,
         session: &SshSession,
         manager: &WorkspaceManager,
         ws_name: &str,
-        repo_name: &str,
-        runtime: &str,
-        worker_os: &str,
+        caps: &WorkerCapabilities,
         remote_project_dir: &str,
-    ) -> Result<(String, ResolvedContainerSpec)> {
+    ) -> Result<ToolchainRegistry> {
         let (meta, ws_dir) = manager.get_workspace_info(ws_name)?;
-        let repo_state = meta.repositories.get(repo_name);
-        let local_repo_dir = repo_state.map(|s| ws_dir.join(&s.path));
-        let repo_cfg = manager.config.repositories.get(repo_name);
+        let mut registry = ToolchainRegistry::default();
 
-        let spec = resolve_container_spec(
-            &manager.config.project_root,
-            manager.config.container.as_ref(),
-            repo_cfg.and_then(|r| r.container.as_ref()),
-            local_repo_dir.as_deref(),
-        )?;
+        let mut repo_names: Vec<String> = meta.repositories.keys().cloned().collect();
+        repo_names.sort();
 
-        let cname = container_name(
-            &self.resolved.project_name,
-            ws_name,
-            if spec.workspace_scoped {
-                None
+        for repo_name in repo_names {
+            let repo_state = meta.repositories.get(&repo_name);
+            let local_repo_dir = repo_state.map(|s| ws_dir.join(&s.path));
+            let repo_cfg = manager.config.repositories.get(&repo_name);
+            let extra_cmds = collect_repo_commands(&manager.config, repo_cfg);
+
+            let spec = resolve_toolchain_spec(
+                &manager.config.project_root,
+                manager.config.toolchain.as_ref(),
+                repo_cfg.and_then(|r| r.toolchain.as_ref()),
+                local_repo_dir.as_deref(),
+                &extra_cmds,
+            );
+
+            let config_name = if spec.workspace_scoped {
+                "workspace.toml".to_string()
             } else {
-                Some(repo_name)
-            },
-        );
+                format!("{}.toml", repo_name)
+            };
+            let remote_cfg_path = format!(
+                "{}/workspaces/{}/.ws/mise/{}",
+                remote_project_dir, ws_name, config_name
+            );
 
-        let check_cmd = format!(
-            "{} && {}",
-            REMOTE_PATH_EXPORT,
-            build_container_check_cmd(runtime, &cname, &spec.image_hash)
-        );
-        let (rc, _, _) = session.exec_capture(&check_cmd).await?;
-        if rc == 0 {
-            return Ok((cname, spec));
+            self.warm_toolchain_with_session(session, caps, &remote_cfg_path, &spec)
+                .await?;
+
+            if !spec.tools.is_empty() && !caps.mise_bin.trim().is_empty() {
+                let env_map: HashMap<String, String> = spec.env.into_iter().collect();
+                registry.toolchains.insert(
+                    repo_name,
+                    ResolvedToolchainEntry {
+                        mise_bin: caps.mise_bin.clone(),
+                        config_path: remote_cfg_path,
+                        env: env_map,
+                    },
+                );
+            }
         }
 
-        OutputHandler::print_info(&format!(
-            "Starting container for %{} on '{}' ({}, {})...",
-            repo_name, self.resolved.name, spec.base_image, spec.image_tag
-        ));
-
-        let cache_root_expr = format!(
-            "{}/.ws-caches",
-            shell_escape(
-                std::path::Path::new(remote_project_dir)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or(remote_project_dir)
-            )
+        let reg_remote_path = format!(
+            "{}/workspaces/{}/{}",
+            remote_project_dir, ws_name, TOOLCHAINS_REGISTRY_REL_PATH
         );
-        let start_script = format!(
-            "{} && {}",
-            REMOTE_PATH_EXPORT,
-            build_container_start_script(
-                runtime,
-                worker_os,
-                &cname,
-                &self.resolved.project_name,
-                ws_name,
-                if spec.workspace_scoped {
-                    "workspace"
-                } else {
-                    repo_name
-                },
-                remote_project_dir,
-                &cache_root_expr,
-                &spec,
-            )
+        let new_json = serde_json::to_string_pretty(&registry)?;
+        let b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            new_json.as_bytes(),
         );
-        let start_rc = session.exec_streaming(&start_script, false).await?;
-        if start_rc != 0 {
-            return Err(WSError::Worker(format!(
-                "Failed to start container '{}' on '{}' (exit {})",
-                cname, self.resolved.name, start_rc
-            )));
-        }
+        let write_cmd = format!(
+            "mkdir -p {} && printf '%s' {} | base64 -d > {}",
+            shell_escape(&format!("{}/workspaces/{}/.ws", remote_project_dir, ws_name)),
+            shell_escape(&b64),
+            shell_escape(&reg_remote_path)
+        );
+        let _ = session.exec_capture(&write_cmd).await;
 
-        Ok((cname, spec))
+        Ok(registry)
     }
 
-    pub async fn exec_in_repo_container_with_session(
+    /// Ensure all required worker-wide, project-scoped, and workspace-scoped backing services
+    /// are running & ready on the worker, write `workspaces/<ws>/.ws/infra.json`, and re-run
+    /// remote `+configure` when infra endpoints changed so `.env` files stay in sync.
+    pub async fn ensure_workspace_services_with_session(
         &self,
         session: &SshSession,
+        manager: &WorkspaceManager,
+        ws_name: &str,
         runtime: &str,
-        cname: &str,
+        remote_project_dir: &str,
+    ) -> Result<InfraRegistry> {
+        // Fetch worker-host.yml to see worker-wide services
+        let (_, host_yaml, _) = session
+            .exec_capture("cat ~/.config/ws/worker-host.yml 2>/dev/null || true")
+            .await?;
+        let worker_host: WorkerHostConfig =
+            serde_yaml::from_str(&host_yaml).unwrap_or_default();
+
+        let specs = merge_scoped_services(&manager.config.services, &worker_host.services)?;
+        if specs.is_empty() {
+            return Ok(InfraRegistry::default());
+        }
+
+        let remote_root_parent = std::path::Path::new(remote_project_dir)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or(remote_project_dir);
+
+        let mut registry = InfraRegistry::default();
+        for spec in &specs {
+            if let Some(ref ext_url) = spec.external_url {
+                let (host, port) = parse_external_url_host_port(ext_url, spec.container_port);
+                registry.services.insert(
+                    spec.name.clone(),
+                    ResolvedInfraEndpoint {
+                        scope: spec.scope.as_str().to_string(),
+                        host,
+                        port,
+                        url: ext_url.clone(),
+                        container: None,
+                    },
+                );
+                continue;
+            }
+
+            let cname = service_container_name(
+                spec.scope,
+                &self.resolved.project_name,
+                ws_name,
+                &spec.name,
+            );
+            let data_dir_expr = match spec.scope {
+                ServiceScope::Worker => Some(format!(
+                    "{}/.ws-services/{}/data",
+                    shell_escape(remote_root_parent),
+                    shell_escape(&spec.name)
+                )),
+                ServiceScope::Project => Some(format!(
+                    "{}/.ws-services/{}/data",
+                    shell_escape(remote_project_dir),
+                    shell_escape(&spec.name)
+                )),
+                ServiceScope::Workspace => None,
+            };
+
+            let script = format!(
+                "{} && {}",
+                REMOTE_PATH_EXPORT,
+                build_service_ensure_script(
+                    runtime,
+                    spec,
+                    &cname,
+                    data_dir_expr.as_deref(),
+                    &self.resolved.project_name,
+                    ws_name,
+                )
+            );
+            let (rc, out, err) = session.exec_capture(&script).await?;
+            if rc != 0 {
+                return Err(WSError::Worker(format!(
+                    "Failed to start {} service '{}' on '{}': {}",
+                    spec.scope.as_str(),
+                    spec.name,
+                    self.resolved.name,
+                    err.trim()
+                )));
+            }
+            let bound_port =
+                parse_bound_port_from_output(&out).unwrap_or(spec.preferred_host_port);
+            registry.services.insert(
+                spec.name.clone(),
+                ResolvedInfraEndpoint {
+                    scope: spec.scope.as_str().to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: bound_port,
+                    url: spec.format_url("127.0.0.1", bound_port),
+                    container: Some(cname),
+                },
+            );
+        }
+
+        // Write workspaces/<ws>/.ws/infra.json on the worker and refresh .env if changed
+        let new_json = serde_json::to_string_pretty(&registry)?;
+        let infra_remote_path = format!(
+            "{}/workspaces/{}/{}",
+            remote_project_dir, ws_name, INFRA_REGISTRY_REL_PATH
+        );
+        let (_, prev_json, _) = session
+            .exec_capture(&format!(
+                "cat {} 2>/dev/null || true",
+                shell_escape(&infra_remote_path)
+            ))
+            .await?;
+
+        if prev_json.trim() != new_json.trim() {
+            let b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                new_json.as_bytes(),
+            );
+            let write_cmd = format!(
+                "mkdir -p {} && printf '%s' {} | base64 -d > {}",
+                shell_escape(&format!("{}/workspaces/{}/.ws", remote_project_dir, ws_name)),
+                shell_escape(&b64),
+                shell_escape(&infra_remote_path)
+            );
+            let _ = session.exec_capture(&write_cmd).await;
+
+            // Re-run +configure on worker so worktree .env files reflect updated INFRA_* values
+            let cfg_cmd = self.build_remote_ws_cmd(
+                remote_project_dir,
+                &[
+                    "lifecycle".to_string(),
+                    format!("@{}", ws_name),
+                    "run".to_string(),
+                    "+configure".to_string(),
+                ],
+            );
+            let _ = session.exec_capture(&cfg_cmd).await;
+        }
+
+        Ok(registry)
+    }
+
+    pub async fn exec_with_toolchain_with_session(
+        &self,
+        session: &SshSession,
+        entry: Option<&ResolvedToolchainEntry>,
+        pkg_manager: Option<&str>,
         remote_repo_dir: &str,
         ws_name: &str,
         repo_name: &str,
+        infra: &InfraRegistry,
         command: &[String],
         interactive_pty: bool,
     ) -> Result<i32> {
-        let mut env_vars = HashMap::new();
+        let mut env_vars = infra.to_env_vars();
         env_vars.insert("WS_WORKSPACE".to_string(), ws_name.to_string());
         env_vars.insert("WS_REPO".to_string(), repo_name.to_string());
-        let cmd_str = command
+        if let Some(tc) = entry {
+            for (k, v) in &tc.env {
+                env_vars.insert(k.clone(), v.clone());
+            }
+        }
+        let user_cmd = command
             .iter()
             .map(|a| shell_escape(a))
             .collect::<Vec<_>>()
             .join(" ");
-        let exec_cmd = format!(
-            "{} && {}",
-            REMOTE_PATH_EXPORT,
-            build_container_exec_cmd(
-                runtime,
-                cname,
-                remote_repo_dir,
-                &env_vars,
-                &cmd_str,
-                interactive_pty,
+        let cmd_str = format!("set -a; [ -f .env ] && . ./.env; set +a; {}", user_cmd);
+        let exec_cmd = if let Some(tc) = entry {
+            format!(
+                "{} && {}",
+                REMOTE_PATH_EXPORT,
+                build_mise_exec_cmd(
+                    &tc.mise_bin,
+                    &tc.config_path,
+                    remote_repo_dir,
+                    &env_vars,
+                    &cmd_str,
+                )
             )
-        );
-        session.exec_streaming(&exec_cmd, interactive_pty).await
+        } else {
+            let mut prefix = vec![format!("cd {}", shell_escape(remote_repo_dir))];
+            for (k, v) in &env_vars {
+                prefix.push(format!("export {}={}", k, shell_escape(v)));
+            }
+            format!("{} && {}; {}", REMOTE_PATH_EXPORT, prefix.join("; "), cmd_str)
+        };
+        let (rc, tail) = session
+            .exec_streaming_with_tail(&exec_cmd, interactive_pty)
+            .await?;
+        if rc != 0 {
+            let hints = analyze_failure(&tail, pkg_manager);
+            if let Some(msg) = format_failure_hints(&hints) {
+                OutputHandler::print_warning(&msg);
+            }
+        }
+        Ok(rc)
     }
 
-    pub async fn shell_in_repo_container_with_session(
+    pub async fn shell_with_toolchain_with_session(
         &self,
         session: &SshSession,
-        runtime: &str,
-        cname: &str,
+        entry: Option<&ResolvedToolchainEntry>,
         remote_workdir: &str,
         ws_name: &str,
         repo_name: &str,
+        infra: &InfraRegistry,
     ) -> Result<i32> {
-        let mut env_vars = HashMap::new();
+        let mut env_vars = infra.to_env_vars();
         env_vars.insert("WS_WORKSPACE".to_string(), ws_name.to_string());
         env_vars.insert("WS_REPO".to_string(), repo_name.to_string());
-        let shell_cmd = "if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh; fi";
-        let exec_cmd = format!(
-            "{} && {}",
-            REMOTE_PATH_EXPORT,
-            build_container_exec_cmd(runtime, cname, remote_workdir, &env_vars, shell_cmd, true)
-        );
+        if let Some(tc) = entry {
+            for (k, v) in &tc.env {
+                env_vars.insert(k.clone(), v.clone());
+            }
+        }
+        let shell_cmd =
+            "set -a; [ -f .env ] && . ./.env; set +a; if command -v bash >/dev/null 2>&1; then exec bash -l; else exec sh; fi";
+        let exec_cmd = if let Some(tc) = entry {
+            format!(
+                "{} && {}",
+                REMOTE_PATH_EXPORT,
+                build_mise_exec_cmd(
+                    &tc.mise_bin,
+                    &tc.config_path,
+                    remote_workdir,
+                    &env_vars,
+                    shell_cmd,
+                )
+            )
+        } else {
+            let mut prefix = vec![format!("cd {}", shell_escape(remote_workdir))];
+            for (k, v) in &env_vars {
+                prefix.push(format!("export {}={}", k, shell_escape(v)));
+            }
+            format!("{} && {}; {}", REMOTE_PATH_EXPORT, prefix.join("; "), shell_cmd)
+        };
         session.exec_streaming(&exec_cmd, true).await
     }
 

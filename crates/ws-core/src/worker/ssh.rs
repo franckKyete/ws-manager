@@ -182,6 +182,17 @@ impl SshSession {
     }
 
     pub async fn exec_streaming(&self, command: &str, interactive_pty: bool) -> Result<i32> {
+        let (rc, _) = self.exec_streaming_with_tail(command, interactive_pty).await?;
+        Ok(rc)
+    }
+
+    /// Stream command output live to the terminal while retaining the last 16 KiB of
+    /// stdout/stderr for post-failure diagnostics.
+    pub async fn exec_streaming_with_tail(
+        &self,
+        command: &str,
+        interactive_pty: bool,
+    ) -> Result<(i32, String)> {
         let channel = self
             .handle
             .channel_open_session()
@@ -234,12 +245,23 @@ impl SshSession {
         remote_host: String,
         remote_port: u16,
     ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        let listener = TcpListener::bind(("127.0.0.1", local_port))
+        self.forward_local_port_on("127.0.0.1", local_port, remote_host, remote_port)
+            .await
+    }
+
+    pub async fn forward_local_port_on(
+        &self,
+        bind_addr: &str,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind((bind_addr, local_port))
             .await
             .map_err(|e| {
                 WSError::Ssh(format!(
-                    "Failed to bind local port 127.0.0.1:{}: {}",
-                    local_port, e
+                    "Failed to bind local port {}:{}: {}",
+                    bind_addr, local_port, e
                 ))
             })?;
         let bound_port = listener.local_addr()?.port();
@@ -402,19 +424,32 @@ async fn authenticate_session(
     )))
 }
 
-async fn run_non_interactive_stream_loop(mut channel: Channel<Msg>) -> Result<i32> {
+const TAIL_CAPTURE_MAX_BYTES: usize = 16 * 1024;
+
+fn append_tail(buf: &mut Vec<u8>, chunk: &[u8]) {
+    buf.extend_from_slice(chunk);
+    if buf.len() > TAIL_CAPTURE_MAX_BYTES {
+        let drop_n = buf.len() - TAIL_CAPTURE_MAX_BYTES;
+        buf.drain(..drop_n);
+    }
+}
+
+async fn run_non_interactive_stream_loop(mut channel: Channel<Msg>) -> Result<(i32, String)> {
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
     let mut exit_code: i32 = 0;
+    let mut tail = Vec::new();
 
     while let Some(msg) = channel.wait().await {
         match msg {
             ChannelMsg::Data { data } => {
+                append_tail(&mut tail, &data);
                 let _ = stdout.write_all(&data).await;
                 let _ = stdout.flush().await;
             }
             ChannelMsg::ExtendedData { data, ext } => {
                 if ext == 1 {
+                    append_tail(&mut tail, &data);
                     let _ = stderr.write_all(&data).await;
                     let _ = stderr.flush().await;
                 }
@@ -426,7 +461,7 @@ async fn run_non_interactive_stream_loop(mut channel: Channel<Msg>) -> Result<i3
             _ => {}
         }
     }
-    Ok(exit_code)
+    Ok((exit_code, String::from_utf8_lossy(&tail).to_string()))
 }
 
 struct RawModeGuard;
@@ -475,7 +510,7 @@ impl Drop for NonBlockingStdinGuard {
 }
 
 #[cfg(unix)]
-async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
+async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<(i32, String)> {
     let _raw_guard = RawModeGuard::enter();
     let _nonblock_guard = NonBlockingStdinGuard::enter()?;
     // SAFETY: STDIN_FILENO remains valid and open for the duration of this loop,
@@ -487,6 +522,7 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
     let mut stdin_buf = [0u8; 1024];
     let mut stdin_eof = false;
     let mut exit_code: i32 = 0;
+    let mut tail = Vec::new();
 
     let mut sigwinch =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
@@ -513,10 +549,12 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
             msg = channel.wait() => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
+                        append_tail(&mut tail, &data);
                         let _ = stdout.write_all(&data).await;
                         let _ = stdout.flush().await;
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        append_tail(&mut tail, &data);
                         let _ = stdout.write_all(&data).await;
                         let _ = stdout.flush().await;
                     }
@@ -568,11 +606,11 @@ async fn run_interactive_pty_loop(mut channel: Channel<Msg>) -> Result<i32> {
         }
     }
 
-    Ok(exit_code)
+    Ok((exit_code, String::from_utf8_lossy(&tail).to_string()))
 }
 
 #[cfg(not(unix))]
-async fn run_interactive_pty_loop(channel: Channel<Msg>) -> Result<i32> {
+async fn run_interactive_pty_loop(channel: Channel<Msg>) -> Result<(i32, String)> {
     run_non_interactive_stream_loop(channel).await
 }
 

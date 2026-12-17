@@ -3,7 +3,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::errors::{Result, WSError};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Max single frame size (64 MiB compressed).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Target uncompressed batch size per PushBatch frame (~4 MiB).
@@ -72,6 +72,18 @@ pub enum AgentRequest {
         zstd_chunk: Vec<u8>,
         is_last: bool,
     },
+    /// Enumerate files and sizes for a pull request so the client can stream chunks with progress.
+    PullManifest {
+        root_rel: String,
+        paths: Vec<String>,
+    },
+    /// Stream a single compressed chunk of a remote file back to the client.
+    PullChunk {
+        root_rel: String,
+        rel_path: String,
+        offset: u64,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +103,9 @@ pub enum AgentResponse {
         mem_free_mb: u64,
         disk_free_gb: u64,
         container_runtime: String,
+        mise_bin: String,
+        pkg_manager: String,
+        allow_sys_packages: bool,
     },
     ProjectReady {
         remote_project_dir: String,
@@ -106,6 +121,15 @@ pub enum AgentResponse {
     PullBatch {
         zstd_payload: Vec<u8>,
         missing: Vec<String>,
+    },
+    PullManifest {
+        entries: Vec<ManifestEntry>,
+        missing: Vec<String>,
+    },
+    PullChunk {
+        zstd_chunk: Vec<u8>,
+        raw_len: usize,
+        is_last: bool,
     },
     Error {
         message: String,

@@ -17,6 +17,7 @@ pub mod output;
 pub mod registry;
 pub mod rollback;
 pub mod systemd;
+pub mod toolchain;
 pub mod utils;
 pub mod watcher;
 pub mod worker;

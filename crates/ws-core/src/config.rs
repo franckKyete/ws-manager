@@ -194,7 +194,9 @@ impl ConfigLoader {
         let mut lifecycle_val = None;
         let mut schema_version = None;
         let mut workspace_cfg = crate::models::WorkspaceRootConfig::default();
-        let mut container_cfg: Option<crate::models::ContainerConfig> = None;
+        let mut toolchain_cfg: Option<crate::models::ToolchainConfig> = None;
+        let mut services_cfg: HashMap<String, crate::models::InfraServiceConfig> = HashMap::new();
+        let mut global_worker_env: HashMap<String, String> = HashMap::new();
 
         if let Some(ref fp) = file_path {
             let content = fs::read_to_string(fp)?;
@@ -357,12 +359,28 @@ impl ConfigLoader {
                     workspace_cfg = crate::models::WorkspaceRootConfig::from_yaml_value(ws_val)
                         .map_err(WSError::Config)?;
                 }
-                if let Some(c_val) = map.get(serde_yaml::Value::String("container".to_string())) {
-                    container_cfg = Some(
-                        serde_yaml::from_value(c_val.clone()).map_err(|e| {
-                            WSError::Config(format!("Invalid top-level container config: {}", e))
+                if let Some(t_val) = map.get(serde_yaml::Value::String("toolchain".to_string())) {
+                    toolchain_cfg = Some(
+                        serde_yaml::from_value(t_val.clone()).map_err(|e| {
+                            WSError::Config(format!("Invalid top-level toolchain config: {}", e))
                         })?,
                     );
+                }
+                if let Some(svc_val) = map.get(serde_yaml::Value::String("services".to_string())) {
+                    services_cfg = serde_yaml::from_value(svc_val.clone()).map_err(|e| {
+                        WSError::Config(format!("Invalid top-level services config: {}", e))
+                    })?;
+                }
+                if let Some(we_val) =
+                    map.get(serde_yaml::Value::String("worker_env".to_string()))
+                {
+                    if let Some(we_map) = we_val.as_mapping() {
+                        for (k, v) in we_map {
+                            if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                                global_worker_env.insert(ks.to_string(), clean_env_val(vs));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -403,7 +421,9 @@ impl ConfigLoader {
             lifecycle: lifecycle_val,
             schema_version,
             workspace: workspace_cfg,
-            container: container_cfg,
+            toolchain: toolchain_cfg,
+            services: services_cfg,
+            worker_env: global_worker_env,
         })
     }
 
@@ -443,7 +463,9 @@ impl ConfigLoader {
         let mut lifecycle_val = None;
         let mut schema_version = None;
         let mut workspace_cfg = crate::models::WorkspaceRootConfig::default();
-        let mut container_cfg: Option<crate::models::ContainerConfig> = None;
+        let mut toolchain_cfg: Option<crate::models::ToolchainConfig> = None;
+        let mut services_cfg: HashMap<String, crate::models::InfraServiceConfig> = HashMap::new();
+        let mut global_worker_env: HashMap<String, String> = HashMap::new();
 
         if let Some(ref fp) = file_path {
             let content = fs::read_to_string(fp)?;
@@ -628,12 +650,28 @@ impl ConfigLoader {
                 }
 
                 // 12. Workspace (additive schema v3 extension)
-                if let Some(c_val) = map.get(serde_yaml::Value::String("container".to_string())) {
-                    container_cfg = Some(
-                        serde_yaml::from_value(c_val.clone()).map_err(|e| {
-                            WSError::Config(format!("Invalid top-level container config: {}", e))
+                if let Some(t_val) = map.get(serde_yaml::Value::String("toolchain".to_string())) {
+                    toolchain_cfg = Some(
+                        serde_yaml::from_value(t_val.clone()).map_err(|e| {
+                            WSError::Config(format!("Invalid top-level toolchain config: {}", e))
                         })?,
                     );
+                }
+                if let Some(svc_val) = map.get(serde_yaml::Value::String("services".to_string())) {
+                    services_cfg = serde_yaml::from_value(svc_val.clone()).map_err(|e| {
+                        WSError::Config(format!("Invalid top-level services config: {}", e))
+                    })?;
+                }
+                if let Some(we_val) =
+                    map.get(serde_yaml::Value::String("worker_env".to_string()))
+                {
+                    if let Some(we_map) = we_val.as_mapping() {
+                        for (k, v) in we_map {
+                            if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                                global_worker_env.insert(ks.to_string(), clean_env_val(vs));
+                            }
+                        }
+                    }
                 }
                 if let Some(ws_val) = map.get(serde_yaml::Value::String("workspace".to_string())) {
                     workspace_cfg = crate::models::WorkspaceRootConfig::from_yaml_value(ws_val)
@@ -758,7 +796,9 @@ impl ConfigLoader {
             lifecycle: lifecycle_val,
             schema_version,
             workspace: workspace_cfg,
-            container: container_cfg,
+            toolchain: toolchain_cfg,
+            services: services_cfg,
+            worker_env: global_worker_env,
         })
     }
 

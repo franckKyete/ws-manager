@@ -478,7 +478,9 @@ mod tests {
             lifecycle,
             schema_version: Some(ws_core::lifecycle::LIFECYCLE_SCHEMA_VERSION),
             workspace: ws_core::models::WorkspaceRootConfig::default(),
-            container: None,
+            toolchain: None,
+            services: std::collections::HashMap::new(),
+            worker_env: std::collections::HashMap::new(),
         };
         (temp_dir, WorkspaceManager::new(config, None))
     }

@@ -10,9 +10,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::errors::{Result, WSError};
 use crate::worker::protocol::{
-    compress_bytes, compress_files, decompress_files, read_frame, write_frame, AgentRequest,
-    AgentResponse, FilePayload, ManifestEntry, LARGE_FILE_CHUNK_BYTES, PROTOCOL_VERSION,
-    TARGET_BATCH_BYTES,
+    compress_bytes, compress_files, decompress_bytes, decompress_files, read_frame, write_frame,
+    AgentRequest, AgentResponse, FilePayload, ManifestEntry, LARGE_FILE_CHUNK_BYTES,
+    PROTOCOL_VERSION, TARGET_BATCH_BYTES,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -674,29 +674,174 @@ where
         local_dest_dir: &Path,
         paths: &[String],
     ) -> Result<(usize, u64, Vec<String>)> {
-        let resp = self
-            .request(&AgentRequest::PullPaths {
+        self.pull_paths_with_progress(remote_root_rel, local_dest_dir, paths, None)
+            .await
+    }
+
+    pub async fn pull_paths_with_progress(
+        &mut self,
+        remote_root_rel: &str,
+        local_dest_dir: &Path,
+        paths: &[String],
+        progress_label: Option<&str>,
+    ) -> Result<(usize, u64, Vec<String>)> {
+        let manifest_resp = self
+            .request(&AgentRequest::PullManifest {
                 root_rel: remote_root_rel.to_string(),
                 paths: paths.to_vec(),
             })
             .await?;
-        match resp {
-            AgentResponse::PullBatch {
-                zstd_payload,
-                missing,
-            } => {
-                let files = decompress_files(&zstd_payload)?;
-                let mut total_bytes = 0u64;
-                for file in &files {
-                    total_bytes += apply_file_payload(local_dest_dir, file)?;
-                }
-                Ok((files.len(), total_bytes, missing))
+        let (entries, missing) = match manifest_resp {
+            AgentResponse::PullManifest { entries, missing } => (entries, missing),
+            other => {
+                return Err(WSError::Worker(format!(
+                    "Unexpected PullManifest response: {:?}",
+                    other
+                )))
             }
-            other => Err(WSError::Worker(format!(
-                "Unexpected PullPaths response: {:?}",
-                other
-            ))),
+        };
+
+        // Filter out files that already exist locally with identical size & blake3 hash
+        let mut to_pull: Vec<ManifestEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let dest = resolve_safe_path(local_dest_dir, &entry.rel_path)?;
+            if let Ok(local_meta) = fs::symlink_metadata(&dest) {
+                if !local_meta.is_dir() {
+                    if let Ok(local_entry) =
+                        build_manifest_entry(&dest, entry.rel_path.clone(), &local_meta)
+                    {
+                        if local_entry.is_symlink == entry.is_symlink
+                            && local_entry.symlink_target == entry.symlink_target
+                            && local_entry.size == entry.size
+                            && local_entry.blake3 == entry.blake3
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+            to_pull.push(entry);
         }
+
+        let total_files = to_pull.len();
+        let total_bytes: u64 = to_pull.iter().map(|e| e.size).sum();
+        let show_progress = progress_label.is_some() && total_files > 0;
+        let label = progress_label.unwrap_or("");
+
+        if show_progress {
+            render_pull_progress(label, 0, total_files, 0, total_bytes);
+        }
+
+        let mut done_files = 0usize;
+        let mut pulled_bytes = 0u64;
+
+        for entry in &to_pull {
+            if entry.is_symlink {
+                let resp = self
+                    .request(&AgentRequest::PullPaths {
+                        root_rel: remote_root_rel.to_string(),
+                        paths: vec![entry.rel_path.clone()],
+                    })
+                    .await?;
+                if let AgentResponse::PullBatch { zstd_payload, .. } = resp {
+                    for file in decompress_files(&zstd_payload)? {
+                        pulled_bytes += apply_file_payload(local_dest_dir, &file)?;
+                    }
+                }
+                done_files += 1;
+                if show_progress {
+                    render_pull_progress(label, done_files, total_files, pulled_bytes, total_bytes);
+                }
+                continue;
+            }
+
+            let dest = resolve_safe_path(local_dest_dir, &entry.rel_path)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let staging_name = format!(
+                ".ws-pull-{:x}",
+                blake3::hash(entry.rel_path.as_bytes()).as_bytes()[0..8]
+                    .iter()
+                    .fold(0u64, |acc, &b| (acc << 8) | b as u64)
+            );
+            let staging_path = dest.parent().unwrap_or(local_dest_dir).join(staging_name);
+            let mut out_file = fs::File::create(&staging_path)?;
+
+            let mut offset = 0u64;
+            loop {
+                let chunk_resp = self
+                    .request(&AgentRequest::PullChunk {
+                        root_rel: remote_root_rel.to_string(),
+                        rel_path: entry.rel_path.clone(),
+                        offset,
+                        max_bytes: LARGE_FILE_CHUNK_BYTES,
+                    })
+                    .await?;
+                let (zstd_chunk, raw_len, is_last) = match chunk_resp {
+                    AgentResponse::PullChunk {
+                        zstd_chunk,
+                        raw_len,
+                        is_last,
+                    } => (zstd_chunk, raw_len, is_last),
+                    other => {
+                        let _ = fs::remove_file(&staging_path);
+                        return Err(WSError::Worker(format!(
+                            "Unexpected PullChunk response: {:?}",
+                            other
+                        )));
+                    }
+                };
+                if raw_len > 0 {
+                    let raw = decompress_bytes(&zstd_chunk)?;
+                    out_file.write_all(&raw)?;
+                    offset += raw.len() as u64;
+                    pulled_bytes += raw.len() as u64;
+                    if show_progress {
+                        render_pull_progress(
+                            label,
+                            done_files,
+                            total_files,
+                            pulled_bytes,
+                            total_bytes,
+                        );
+                    }
+                }
+                if is_last {
+                    break;
+                }
+            }
+            drop(out_file);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = entry.mode & 0o7777;
+                if mode != 0 {
+                    let _ = fs::set_permissions(&staging_path, fs::Permissions::from_mode(mode));
+                }
+            }
+            if entry.mtime_secs > 0 {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&staging_path) {
+                    let ts = UNIX_EPOCH + Duration::from_secs(entry.mtime_secs as u64);
+                    let _ = f.set_modified(ts);
+                }
+            }
+            if dest.is_dir() {
+                let _ = fs::remove_dir_all(&dest);
+            }
+            fs::rename(&staging_path, &dest)?;
+
+            done_files += 1;
+            if show_progress {
+                render_pull_progress(label, done_files, total_files, pulled_bytes, total_bytes);
+            }
+        }
+
+        if show_progress {
+            clear_progress();
+        }
+        Ok((done_files, pulled_bytes, missing))
     }
 
     pub async fn push_incremental_paths(
@@ -773,11 +918,26 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn render_progress(label: &str, done_files: usize, total_files: usize, sent_bytes: u64, total_bytes: u64) {
+    render_transfer_progress("↑", label, done_files, total_files, sent_bytes, total_bytes);
+}
+
+fn render_pull_progress(label: &str, done_files: usize, total_files: usize, pulled_bytes: u64, total_bytes: u64) {
+    render_transfer_progress("↓", label, done_files, total_files, pulled_bytes, total_bytes);
+}
+
+fn render_transfer_progress(
+    arrow: &str,
+    label: &str,
+    done_files: usize,
+    total_files: usize,
+    done_bytes: u64,
+    total_bytes: u64,
+) {
     if !std::io::stderr().is_terminal() {
         return;
     }
     let pct = if total_bytes > 0 {
-        ((sent_bytes.min(total_bytes) as f64 / total_bytes as f64) * 100.0).round() as u32
+        ((done_bytes.min(total_bytes) as f64 / total_bytes as f64) * 100.0).round() as u32
     } else if total_files > 0 {
         ((done_files.min(total_files) as f64 / total_files as f64) * 100.0).round() as u32
     } else {
@@ -786,11 +946,12 @@ fn render_progress(label: &str, done_files: usize, total_files: usize, sent_byte
     let mut err = std::io::stderr().lock();
     let _ = write!(
         err,
-        "\r\x1b[2K  ↑ {}: {}/{} files ({} / {}, {}%)",
+        "\r\x1b[2K  {} {}: {}/{} files ({} / {}, {}%)",
+        arrow,
         label,
         done_files.min(total_files),
         total_files,
-        format_bytes(sent_bytes.min(total_bytes)),
+        format_bytes(done_bytes.min(total_bytes)),
         format_bytes(total_bytes),
         pct
     );

@@ -46,6 +46,20 @@ pub enum HookWhen {
     IfStale,
 }
 
+/// Where a lifecycle hook should execute when invoked remotely (`--remote` / `-w`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookTarget {
+    /// Run wherever `ws lifecycle` / `ws setup` is invoked (default).
+    #[default]
+    Auto,
+    /// Always run on the local client machine (when invoked remotely, deferred until
+    /// after remote stages complete and any `pull:` artifacts are streamed back).
+    Local,
+    /// Only run on a remote worker (skipped during local execution).
+    Remote,
+}
+
 /// A single lifecycle hook/command.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LifecycleHook {
@@ -64,6 +78,12 @@ pub struct LifecycleHook {
     /// Continue executing remaining hooks in stage on failure.
     #[serde(default)]
     pub continue_on_error: bool,
+    /// Execution target (`auto`, `local`, or `remote`). Configured via `where:` in YAML.
+    #[serde(default, rename = "where", alias = "target")]
+    pub target: HookTarget,
+    /// Relative paths to pull from the remote worker before running a `where: local` hook.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull: Vec<String>,
 }
 
 impl LifecycleHook {
@@ -75,6 +95,8 @@ impl LifecycleHook {
                 when: HookWhen::Once,
                 cwd: None,
                 continue_on_error: false,
+                target: HookTarget::Auto,
+                pull: Vec::new(),
             });
         }
         if let Some(obj) = val.as_object() {
@@ -103,12 +125,35 @@ impl LifecycleHook {
                 .or_else(|| obj.get("allow_failure"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let target = match obj
+                .get("where")
+                .or_else(|| obj.get("target"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "local" => HookTarget::Local,
+                "remote" | "worker" => HookTarget::Remote,
+                _ => HookTarget::Auto,
+            };
+            let pull = match obj.get("pull") {
+                Some(serde_json::Value::String(s)) => vec![s.clone()],
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect(),
+                _ => Vec::new(),
+            };
             return Some(Self {
                 run,
                 name,
                 when,
                 cwd,
                 continue_on_error,
+                target,
+                pull,
             });
         }
         None
@@ -125,6 +170,8 @@ impl LifecycleHook {
                 when: HookWhen::Once,
                 cwd: None,
                 continue_on_error: false,
+                target: HookTarget::Auto,
+                pull: Vec::new(),
             }];
         }
         if let Some(arr) = val.as_array() {
@@ -139,6 +186,8 @@ impl LifecycleHook {
                         when: HookWhen::Once,
                         cwd: None,
                         continue_on_error: false,
+                        target: HookTarget::Auto,
+                        pull: Vec::new(),
                     });
                 }
             }
@@ -453,12 +502,31 @@ pub fn run_hooks(
         return Ok(true);
     }
 
+    let on_worker = std::env::var("WS_WORKER_EXEC").ok().as_deref() == Some("1");
     let mut any_ran = false;
     for (i, hook) in hooks.iter().enumerate() {
         if hook.run.is_none() {
             continue;
         }
         let (label, expanded) = expanded_command(ctx, opts, hook);
+        if on_worker && hook.target == HookTarget::Local {
+            OutputHandler::print_setup_step(
+                i + 1,
+                &format!("[deferred -> local] {}", label),
+                &expanded,
+                "info",
+            );
+            continue;
+        }
+        if !on_worker && hook.target == HookTarget::Remote {
+            OutputHandler::print_setup_step(
+                i + 1,
+                &format!("[skipped -> remote only] {}", label),
+                &expanded,
+                "info",
+            );
+            continue;
+        }
         let hook_done = hook.when != HookWhen::Always
             && state.is_done(&key, fingerprint.as_deref(), &hook.when);
         if hook_done && !opts.force {
@@ -489,7 +557,27 @@ pub fn run_hooks(
 
         OutputHandler::print_command_start(&expanded);
         let t0 = Instant::now();
-        let ret = run_shell_command(&expanded, &cwd, Some(ctx.env_vars));
+        let toolchain_entry = ctx.repo_name.and_then(|repo| {
+            crate::toolchain::ToolchainRegistry::load(ws_dir)
+                .and_then(|reg| reg.get(repo).cloned())
+        });
+        let ret = if let Some(entry) = toolchain_entry {
+            let cwd_str = cwd.to_string_lossy().to_string();
+            let mut merged_env = ctx.env_vars.clone();
+            for (k, v) in &entry.env {
+                merged_env.insert(k.clone(), v.clone());
+            }
+            let wrapped = crate::toolchain::build_mise_exec_cmd(
+                &entry.mise_bin,
+                &entry.config_path,
+                &cwd_str,
+                &merged_env,
+                &expanded,
+            );
+            run_shell_command(&wrapped, &cwd, None)
+        } else {
+            run_shell_command(&expanded, &cwd, Some(ctx.env_vars))
+        };
         let elapsed = t0.elapsed().as_secs_f64();
         OutputHandler::print_command_done(&expanded, elapsed, ret == 0, ret);
         any_ran = true;
@@ -518,6 +606,86 @@ pub fn run_hooks(
         let _ = state.save(ws_dir);
     }
     Ok(true)
+}
+
+/// Collect all `where: local` hooks matching the selected repositories and optional stage
+/// filter (e.g. `["configure", "install", "install-apk"]` or `None` for all configure + setup stages).
+pub fn collect_deferred_local_hooks(
+    config: &AppConfig,
+    target_repos: &[String],
+    stages_filter: Option<&[String]>,
+) -> Vec<(Option<String>, String, LifecycleHook)> {
+    let matches_stage = |stage_key: &str| -> bool {
+        let Some(filter) = stages_filter else {
+            return stage_key == PHASE_CONFIGURE || stage_key.starts_with("setup:");
+        };
+        if filter.is_empty() {
+            return stage_key == PHASE_CONFIGURE || stage_key.starts_with("setup:");
+        }
+        filter.iter().any(|raw| {
+            let clean = raw.trim_start_matches('+');
+            clean == stage_key
+                || format!("setup:{}", clean) == stage_key
+                || (clean == "setup" && stage_key.starts_with("setup:"))
+        })
+    };
+
+    let mut out = Vec::new();
+
+    // 1. Project/workspace-level hooks
+    let proj_scope = LifecycleScope::from_value(config.lifecycle.as_ref());
+    if matches_stage(PHASE_CONFIGURE) {
+        if let Some(hooks) = proj_scope.stages.get(PHASE_CONFIGURE) {
+            for h in hooks {
+                if h.target == HookTarget::Local && h.run.is_some() {
+                    out.push((None, PHASE_CONFIGURE.to_string(), h.clone()));
+                }
+            }
+        }
+    }
+    for stage_name in &proj_scope.setup_order {
+        let key = format!("setup:{}", stage_name);
+        if matches_stage(&key) {
+            if let Some(hooks) = proj_scope.stages.get(&key) {
+                for h in hooks {
+                    if h.target == HookTarget::Local && h.run.is_some() {
+                        out.push((None, key.clone(), h.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Repository-level hooks
+    for r_name in target_repos {
+        let Some(repo_cfg) = config.repositories.get(r_name) else {
+            continue;
+        };
+        let scope = LifecycleScope::from_value(repo_cfg.lifecycle.as_ref());
+        if matches_stage(PHASE_CONFIGURE) {
+            if let Some(hooks) = scope.stages.get(PHASE_CONFIGURE) {
+                for h in hooks {
+                    if h.target == HookTarget::Local && h.run.is_some() {
+                        out.push((Some(r_name.clone()), PHASE_CONFIGURE.to_string(), h.clone()));
+                    }
+                }
+            }
+        }
+        for stage_name in &scope.setup_order {
+            let key = format!("setup:{}", stage_name);
+            if matches_stage(&key) {
+                if let Some(hooks) = scope.stages.get(&key) {
+                    for h in hooks {
+                        if h.target == HookTarget::Local && h.run.is_some() {
+                            out.push((Some(r_name.clone()), key.clone(), h.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Get lifecycle hooks for a stage with no legacy runtime fallback.

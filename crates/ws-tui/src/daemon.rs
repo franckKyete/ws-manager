@@ -396,6 +396,26 @@ pub struct AttachedSessionClient {
     pub copy_toast: Option<(String, Instant)>,
     pub initial_focus: Option<String>,
     pub start_time: Instant,
+    pub remote_worker: Option<String>,
+    /// Client LAN IP when remote tunnels are bound on 0.0.0.0 (`--expose-lan`)
+    pub remote_lan_ip: Option<String>,
+    /// Map of service_name -> Vec<(remote_port, local_port)> when attached remotely
+    pub remote_port_map: HashMap<String, Vec<(u16, u16)>>,
+}
+
+fn parse_remote_port_map(raw: &str) -> HashMap<String, Vec<(u16, u16)>> {
+    let mut map: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+    for entry in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        // Format: <service>:<remote_port>=<local_port>
+        if let Some((svc_remote, local_str)) = entry.split_once('=') {
+            if let Some((svc, remote_str)) = svc_remote.rsplit_once(':') {
+                if let (Ok(rp), Ok(lp)) = (remote_str.parse::<u16>(), local_str.parse::<u16>()) {
+                    map.entry(svc.to_string()).or_default().push((rp, lp));
+                }
+            }
+        }
+    }
+    map
 }
 
 #[derive(Clone, Debug)]
@@ -430,11 +450,72 @@ impl AttachedSessionClient {
             copy_toast: None,
             initial_focus,
             start_time: Instant::now(),
+            remote_worker: std::env::var("WS_REMOTE_WORKER")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            remote_lan_ip: std::env::var("WS_REMOTE_LAN_IP")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            remote_port_map: std::env::var("WS_REMOTE_PORT_MAP")
+                .ok()
+                .map(|s| parse_remote_port_map(&s))
+                .unwrap_or_default(),
         }
     }
 
     pub fn get_cursor(&self, service: &str) -> (usize, usize) {
         self.cursors.get(service).copied().unwrap_or((0, 0))
+    }
+
+    fn format_service_port_badge(&self, name: &str, svc_info: Option<&ServiceInfo>) -> String {
+        if self.remote_worker.is_some() {
+            let mapped = self.remote_port_map.get(name);
+            let detected_port = svc_info.map(|i| i.port).unwrap_or(0);
+            let host = self.remote_lan_ip.as_deref().unwrap_or("localhost");
+            if let Some(pairs) = mapped.filter(|v| !v.is_empty()) {
+                if let Some(&(rp, lp)) = pairs.iter().find(|(rp, _)| *rp == detected_port) {
+                    return format!(" http://{}:{} (remote :{}) ", host, lp, rp);
+                }
+                if pairs.len() == 1 {
+                    let (rp, lp) = pairs[0];
+                    if detected_port > 0 && detected_port != rp {
+                        return format!(
+                            " http://{}:{} (-> :{}) | remote :{} ",
+                            host, lp, rp, detected_port
+                        );
+                    }
+                    return format!(" http://{}:{} (remote :{}) ", host, lp, rp);
+                }
+                let formatted = pairs
+                    .iter()
+                    .map(|(rp, lp)| format!(":{}->:{}", lp, rp))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return format!(" local {} ", formatted);
+            }
+            if detected_port > 0 {
+                return format!(" remote :{} (unforwarded) ", detected_port);
+            }
+            return String::new();
+        }
+
+        if let Some(info) = svc_info {
+            if info.ports.len() > 1 {
+                let formatted = info
+                    .ports
+                    .iter()
+                    .map(|p| format!(":{}", p))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" ports {} ", formatted)
+            } else if info.port > 0 {
+                format!(" http://localhost:{} ", info.port)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
     }
 
     pub fn set_cursor(&mut self, service: &str, pos: (usize, usize)) {
@@ -1148,13 +1229,26 @@ impl AttachedSessionClient {
             UIMode::Navigation => Span::raw(""),
         };
 
-        let title_line = Line::from(vec![
-            Span::styled(
-                format!(" WORKSPACE: {} [ATTACHED] ", self.workspace_name),
+        let mut title_spans = vec![Span::styled(
+            if self.remote_worker.is_some() {
+                format!(" WORKSPACE: {} ", self.workspace_name)
+            } else {
+                format!(" WORKSPACE: {} [ATTACHED] ", self.workspace_name)
+            },
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(ref worker) = self.remote_worker {
+            title_spans.push(Span::styled(
+                format!(" REMOTE: {} ", worker),
                 Style::default()
-                    .fg(Color::White)
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            ),
+            ));
+        }
+        title_spans.extend([
             mode_badge,
             Span::styled(
                 format!(" Focused: [{}]", self.focused_service_name().to_uppercase()),
@@ -1172,6 +1266,7 @@ impl AttachedSessionClient {
                 Style::default().fg(Color::DarkGray),
             ),
         ]);
+        let title_line = Line::from(title_spans);
 
         let border_color = match self.mode {
             UIMode::Visual => Color::Magenta,
@@ -1413,23 +1508,7 @@ impl AttachedSessionClient {
             (" ● RUNNING ", Color::Green)
         };
 
-        let port_str = if let Some(info) = svc_info {
-            if info.ports.len() > 1 {
-                let formatted = info
-                    .ports
-                    .iter()
-                    .map(|p| format!(":{}", p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(" ports {} ", formatted)
-            } else if info.port > 0 {
-                format!(" http://localhost:{} ", info.port)
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
+        let port_str = self.format_service_port_badge(name, svc_info);
 
         let actual_offset = self
             .cached_panes

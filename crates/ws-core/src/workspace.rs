@@ -1362,7 +1362,7 @@ impl WorkspaceManager {
             .enable_all()
             .build()
             .unwrap();
-        let _ = rt.block_on(async {
+        let attach_res = rt.block_on(async {
             ws_tui::attach_workspace_session(
                 workspace_name.to_string(),
                 sock_path,
@@ -1371,7 +1371,7 @@ impl WorkspaceManager {
             )
             .await
         });
-        Ok(())
+        attach_res.map(|_| ()).map_err(WSError::General)
     }
 
     pub fn run_raw_bridge(
@@ -3162,8 +3162,15 @@ impl WorkspaceManager {
             .unwrap_or_else(|| resolved_lan_ip.clone());
 
         let recorded_leases = EnvEngine::read_service_discovery_descriptor(&ws_dir);
-        let (service_ports, has_shifted) =
-            allocate_workspace_ports(&self.config.repositories, slot, recorded_leases.as_ref());
+        let (service_ports, has_shifted) = if self.is_daemon_active(workspace_name) {
+            crate::network::allocate_workspace_ports_preserving_active(
+                &self.config.repositories,
+                slot,
+                recorded_leases.as_ref(),
+            )
+        } else {
+            allocate_workspace_ports(&self.config.repositories, slot, recorded_leases.as_ref())
+        };
         if has_shifted {
             OutputHandler::print_warning(
                 &format!("Active socket collision detected for workspace '@{}'. Dynamically re-allocated free ports and synchronized worktree .env files.", workspace_name)
@@ -3236,10 +3243,29 @@ impl WorkspaceManager {
                             Some(&public_host),
                             interface,
                         );
+                        let final_cmd = if let Some(entry) =
+                            crate::toolchain::ToolchainRegistry::load(&ws_dir)
+                                .and_then(|reg| reg.get(r_name).cloned())
+                        {
+                            let wt_str = wt_path.to_string_lossy().to_string();
+                            let mut merged_env = env_vars.clone();
+                            for (k, v) in &entry.env {
+                                merged_env.insert(k.clone(), v.clone());
+                            }
+                            crate::toolchain::build_mise_exec_cmd(
+                                &entry.mise_bin,
+                                &entry.config_path,
+                                &wt_str,
+                                &merged_env,
+                                &expanded_cmd,
+                            )
+                        } else {
+                            expanded_cmd
+                        };
                         launch_entries.push((
                             r_name.clone(),
                             wt_path.display().to_string(),
-                            expanded_cmd,
+                            final_cmd,
                             env_vars,
                         ));
                     }
@@ -3319,26 +3345,60 @@ impl WorkspaceManager {
                     })
                     .collect();
 
-                let w_name = workspace_name.to_string();
-                let s_path = sock_path.clone();
-                let l_dir = Some(log_dir.clone());
+                let specs_path = ws_dir.join(".ws").join("daemon-specs.json");
+                let specs_json = serde_json::to_string(&specs)
+                    .map_err(|e| WSError::General(format!("Failed to serialize service specs: {}", e)))?;
+                std::fs::write(&specs_path, specs_json)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&specs_path, std::fs::Permissions::from_mode(0o600));
+                }
 
-                // Spawn daemon in a background thread with tokio runtime
-                std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap();
-                    rt.block_on(async {
-                        let _ = ws_tui::start_workspace_daemon(w_name, specs, s_path, l_dir).await;
-                    });
-                });
+                // Spawn truly detached background daemon process so it survives `ws start -d`
+                // and SSH session exit.
+                let exe = std::env::current_exe().map_err(|e| {
+                    WSError::General(format!("Failed to locate current ws binary: {}", e))
+                })?;
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("_workspace-daemon")
+                    .arg("--workspace")
+                    .arg(workspace_name)
+                    .arg("--socket")
+                    .arg(&sock_path)
+                    .arg("--log-dir")
+                    .arg(&log_dir)
+                    .arg("--specs-file")
+                    .arg(&specs_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            libc::setsid();
+                            Ok(())
+                        });
+                    }
+                }
+                cmd.spawn().map_err(|e| {
+                    WSError::General(format!("Failed to spawn workspace daemon: {}", e))
+                })?;
 
-                for _ in 0..60 {
+                for _ in 0..80 {
                     if self.is_daemon_active(workspace_name) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if !self.is_daemon_active(workspace_name) {
+                    return Err(WSError::General(format!(
+                        "Workspace daemon for '{}' failed to start (socket {} not active).",
+                        workspace_name,
+                        sock_path.display()
+                    )));
                 }
             }
             Ok(())
@@ -4758,6 +4818,7 @@ mod tests {
             env: HashMap::new(),
             secret_env: HashMap::new(),
             private_env: HashMap::new(),
+            worker_env: HashMap::new(),
             env_file: ".env".to_string(),
             env_example: ".env.example".to_string(),
             setup: Vec::new(),
@@ -4765,7 +4826,7 @@ mod tests {
             secrets: Vec::new(),
             copy_files: Vec::new(),
             lifecycle: None,
-            container: None,
+            toolchain: None,
         };
 
         let yaml = serde_yaml::to_string(&repo).unwrap();

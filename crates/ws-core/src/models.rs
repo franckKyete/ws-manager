@@ -28,19 +28,49 @@ pub fn clean_env_val(val: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ContainerConfig {
+pub struct LocalInfraOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InfraServiceConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dockerfile: Option<String>,
+    pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub packages: Vec<String>,
+    pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mounts: Vec<String>,
+    pub databases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalInfraOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToolchainConfig {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tools: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub php_extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 }
@@ -65,6 +95,8 @@ pub struct RepoConfig {
     pub secret_env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub private_env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub worker_env: HashMap<String, String>,
     #[serde(
         default = "default_env_file",
         skip_serializing_if = "is_default_env_file"
@@ -86,7 +118,7 @@ pub struct RepoConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerConfig>,
+    pub toolchain: Option<ToolchainConfig>,
 }
 
 fn default_env_file() -> String {
@@ -122,6 +154,7 @@ impl RepoConfig {
             env: HashMap::new(),
             secret_env: HashMap::new(),
             private_env: HashMap::new(),
+            worker_env: HashMap::new(),
             env_file: ".env".to_string(),
             env_example: ".env.example".to_string(),
             setup: Vec::new(),
@@ -129,7 +162,7 @@ impl RepoConfig {
             secrets: Vec::new(),
             copy_files: Vec::new(),
             lifecycle: None,
-            container: None,
+            toolchain: None,
         }
     }
 
@@ -351,11 +384,22 @@ impl RepoConfig {
             .get(serde_yaml::Value::String("lifecycle".to_string()))
             .and_then(|v| serde_json::to_value(v).ok());
 
-        let container = mapping
-            .get(serde_yaml::Value::String("container".to_string()))
+        let mut worker_env = HashMap::new();
+        if let Some(wenv_val) = mapping.get(serde_yaml::Value::String("worker_env".to_string())) {
+            if let Some(wenv_map) = wenv_val.as_mapping() {
+                for (k, v) in wenv_map {
+                    if let (Some(ks), Some(vs)) = (k.as_str(), v.as_str()) {
+                        worker_env.insert(ks.to_string(), clean_env_val(vs));
+                    }
+                }
+            }
+        }
+
+        let toolchain = mapping
+            .get(serde_yaml::Value::String("toolchain".to_string()))
             .map(|v| {
-                serde_yaml::from_value::<ContainerConfig>(v.clone())
-                    .map_err(|e| format!("Invalid container config for repo '{}': {}", name, e))
+                serde_yaml::from_value::<ToolchainConfig>(v.clone())
+                    .map_err(|e| format!("Invalid toolchain config for repo '{}': {}", name, e))
             })
             .transpose()?;
 
@@ -370,6 +414,7 @@ impl RepoConfig {
             env: public_env,
             secret_env,
             private_env,
+            worker_env,
             env_file,
             env_example,
             setup: setup_list,
@@ -377,7 +422,7 @@ impl RepoConfig {
             secrets: Vec::new(),
             copy_files,
             lifecycle,
-            container,
+            toolchain,
         })
     }
 }
@@ -750,6 +795,10 @@ pub struct WorkspaceRootConfig {
     pub env_example: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save: Option<WorkspaceSaveConfig>,
+    /// Bind remote worker SSH tunnels on `0.0.0.0` (LAN) and resolve `${SERVICE_URL_LAN:*}`
+    /// to this client's LAN IP so phones/devices on the same Wi-Fi can reach remote services.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expose_lan: bool,
 }
 
 impl WorkspaceRootConfig {
@@ -758,6 +807,7 @@ impl WorkspaceRootConfig {
             && self.env.is_empty()
             && self.env_file == default_env_file()
             && self.env_example == default_env_example()
+            && !self.expose_lan
             && self
                 .save
                 .as_ref()
@@ -778,6 +828,7 @@ impl WorkspaceRootConfig {
             env_file: default_env_file(),
             env_example: default_env_example(),
             save: None,
+            expose_lan: false,
         };
 
         if let Some(files_val) = mapping
@@ -843,6 +894,13 @@ impl WorkspaceRootConfig {
             }
         }
 
+        if let Some(expose) = mapping
+            .get(serde_yaml::Value::String("expose_lan".to_string()))
+            .and_then(|v| v.as_bool())
+        {
+            cfg.expose_lan = expose;
+        }
+
         Ok(cfg)
     }
 
@@ -882,7 +940,9 @@ pub struct AppConfig {
     pub lifecycle: Option<serde_json::Value>,
     pub schema_version: Option<u32>,
     pub workspace: WorkspaceRootConfig,
-    pub container: Option<ContainerConfig>,
+    pub toolchain: Option<ToolchainConfig>,
+    pub services: HashMap<String, InfraServiceConfig>,
+    pub worker_env: HashMap<String, String>,
 }
 
 impl AppConfig {

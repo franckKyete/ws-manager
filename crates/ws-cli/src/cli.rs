@@ -252,7 +252,10 @@ pub enum Commands {
     #[command(about = "Track local activity and sync time reports")]
     Activity(ActivityCommandArgs),
 
-    // ==================== 9. Remote SSH Workers ====================
+    // ==================== 9. Remote SSH Workers & Toolchains ====================
+    #[command(alias = "tc", about = "Inspect and manage project toolchain dependencies (mise tools & system packages)")]
+    Toolchain(ToolchainCommandArgs),
+
     #[command(about = "Manage and sync remote SSH worker machines")]
     Worker(WorkerCommandArgs),
 
@@ -261,6 +264,18 @@ pub enum Commands {
 
     #[command(name = "_worker-daemon", hide = true)]
     InternalWorkerDaemon(WorkerDaemonArgs),
+
+    #[command(name = "_workspace-daemon", hide = true)]
+    InternalWorkspaceDaemon {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        #[arg(long)]
+        specs_file: PathBuf,
+    },
 }
 
 // Subcommand Argument Structs
@@ -543,6 +558,18 @@ pub struct StartArgs {
 
     #[arg(long = "no-sync", help = "Skip pre-start delta sync to the worker")]
     pub no_sync: bool,
+
+    #[arg(
+        long = "no-watch",
+        help = "Do not auto-start the background file-sync watcher on remote launch"
+    )]
+    pub no_watch: bool,
+
+    #[arg(
+        long = "expose-lan",
+        help = "Bind remote port tunnels on 0.0.0.0 (LAN) and resolve SERVICE_URL_LAN to this machine's LAN IP"
+    )]
+    pub expose_lan: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1346,6 +1373,45 @@ pub enum ActivityIdsAction {
 // ==================== Remote SSH Workers CLI ====================
 
 #[derive(Args, Debug)]
+pub struct ToolchainCommandArgs {
+    #[command(subcommand)]
+    pub action: Option<ToolchainAction>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ToolchainAction {
+    #[command(alias = "ls", about = "List auto-detected and declared toolchain dependencies")]
+    List {
+        #[arg(help = "Optional repository filter (%<repo>)")]
+        repo: Option<String>,
+    },
+
+    #[command(about = "Add a mise tool, system package (--sys), or PHP extension (--php-ext) to ws-project.yml")]
+    Add {
+        #[arg(help = "Tool spec (e.g. 'java@temurin-17', 'ripgrep') or package/extension name")]
+        spec: String,
+        #[arg(help = "Optional target repository (%<repo>); defaults to project root")]
+        repo: Option<String>,
+        #[arg(long = "sys", help = "Add as a canonical OS system package (e.g. postgresql-client)")]
+        sys: bool,
+        #[arg(long = "php-ext", help = "Add as a PHP extension (e.g. redis, pdo_pgsql)")]
+        php_ext: bool,
+    },
+
+    #[command(aliases = ["rm", "delete"], about = "Remove a declared tool, system package (--sys), or PHP extension (--php-ext)")]
+    Remove {
+        #[arg(help = "Tool, package, or extension name to remove")]
+        name: String,
+        #[arg(help = "Optional target repository (%<repo>); defaults to project root")]
+        repo: Option<String>,
+        #[arg(long = "sys", help = "Remove from system_packages")]
+        sys: bool,
+        #[arg(long = "php-ext", help = "Remove from php_extensions")]
+        php_ext: bool,
+    },
+}
+
+#[derive(Args, Debug)]
 pub struct WorkerCommandArgs {
     #[command(subcommand)]
     pub action: Option<WorkerAction>,
@@ -1354,7 +1420,7 @@ pub struct WorkerCommandArgs {
 #[derive(Subcommand, Debug)]
 pub enum WorkerAction {
     #[command(
-        about = "Enable this machine to accept remote ws worker connections (verifies sshd and docker/podman)"
+        about = "Enable this machine to accept remote ws worker connections (verifies sshd, mise, and optional docker/podman for backing services)"
     )]
     Enable {
         #[arg(
@@ -1370,16 +1436,21 @@ pub enum WorkerAction {
         ssh_port: Option<u16>,
         #[arg(
             long = "runtime",
-            help = "Container runtime to use on this worker: docker or podman (default: auto-detect)"
+            help = "Container runtime for backing services on this worker: docker or podman (default: auto-detect)"
         )]
         runtime: Option<String>,
+        #[arg(
+            long = "allow-sys-packages",
+            help = "Allow remote clients to install detected OS system packages via passwordless sudo"
+        )]
+        allow_sys_packages: bool,
     },
 
     #[command(about = "Disable this machine from accepting remote ws worker connections")]
     Disable,
 
     #[command(
-        about = "Verify SSH + worker opt-in, interactively warm containers, and register a remote worker"
+        about = "Verify SSH + worker opt-in, interactively warm toolchains, and register a remote worker"
     )]
     Add {
         #[arg(help = "Worker alias name (e.g. 'buildbox', 'cloud-gpu')")]
@@ -1404,7 +1475,7 @@ pub enum WorkerAction {
         default: bool,
         #[arg(long = "yes", help = "Non-interactive: skip prompts and accept defaults")]
         yes: bool,
-        #[arg(long = "no-warm", help = "Skip interactive container warm-up after registration")]
+        #[arg(long = "no-warm", help = "Skip interactive toolchain warm-up after registration")]
         no_warm: bool,
     },
 
@@ -1415,6 +1486,18 @@ pub enum WorkerAction {
     Remove {
         #[arg(help = "Worker name to remove")]
         name: String,
+    },
+
+    #[command(alias = "use", about = "Set the default remote worker (globally or for the current project)")]
+    Default {
+        #[arg(help = "Worker name to set as default")]
+        name: String,
+        #[arg(
+            short = 'p',
+            long = "project",
+            help = "Set default only for the current project (.ws/workers.yml)"
+        )]
+        project: bool,
     },
 
     #[command(about = "Check connectivity, remote ws version, and system load for a worker")]
@@ -1453,6 +1536,18 @@ pub enum WorkerAction {
         remote: bool,
     },
 
+    #[command(about = "Copy files/directories to or from a worker via scp (use '<worker>:<path>' or ':<path>' for default worker)")]
+    Cp {
+        #[arg(help = "Source path (local path, '<worker>:<remote_path>', or ':<remote_path>')")]
+        src: String,
+        #[arg(help = "Destination path (local path, '<worker>:<remote_path>', or ':<remote_path>')")]
+        dst: String,
+        #[arg(short = 'w', long = "worker", help = "Override worker name for ':<path>'")]
+        worker: Option<String>,
+        #[arg(short = 'r', long = "recursive", help = "Recursively copy directories")]
+        recursive: bool,
+    },
+
     #[command(about = "Continuously watch and sync local edits to a worker in realtime")]
     Watch {
         #[arg(help = "Workspace name (@<name>)")]
@@ -1476,6 +1571,88 @@ pub enum WorkerAction {
         #[arg(long = "remote", help = "Use default worker")]
         remote: bool,
     },
+
+    #[command(about = "Manage worker-wide shared backing services (postgres, redis, minio, etc.)")]
+    Service(WorkerServiceArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct WorkerServiceArgs {
+    #[command(subcommand)]
+    pub action: Option<WorkerServiceAction>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkerServiceAction {
+    #[command(about = "Register and start a worker-wide backing service")]
+    Add {
+        #[arg(help = "Service name or preset (e.g. 'postgres', 'redis', 'minio', 'mysql', 'mongo')")]
+        name: String,
+        #[arg(long = "preset", help = "Built-in preset name (defaults to service name if known)")]
+        preset: Option<String>,
+        #[arg(long = "version", help = "Preset image version tag (e.g. '16', '7')")]
+        version: Option<String>,
+        #[arg(long = "image", help = "Custom container image")]
+        image: Option<String>,
+        #[arg(short = 'p', long = "port", help = "Service port override")]
+        port: Option<u16>,
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL", help = "Environment variable override (repeatable)")]
+        env: Vec<String>,
+        #[arg(long = "external", help = "Use an existing external service URL instead of spawning a container")]
+        external: Option<String>,
+        #[arg(long = "no-start", help = "Register without starting immediately")]
+        no_start: bool,
+        #[arg(short = 'w', long = "worker", help = "Manage on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Manage on the default remote worker")]
+        remote: bool,
+    },
+
+    #[command(alias = "ls", about = "List worker-wide backing services and their status")]
+    List {
+        #[arg(short = 'w', long = "worker", help = "List on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "List on the default remote worker")]
+        remote: bool,
+    },
+
+    #[command(about = "Start a registered worker-wide backing service")]
+    Start {
+        #[arg(help = "Service name")]
+        name: String,
+        #[arg(short = 'w', long = "worker", help = "Start on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Start on the default remote worker")]
+        remote: bool,
+    },
+
+    #[command(about = "Stop a running worker-wide backing service")]
+    Stop {
+        #[arg(help = "Service name")]
+        name: String,
+        #[arg(short = 'w', long = "worker", help = "Stop on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Stop on the default remote worker")]
+        remote: bool,
+    },
+
+    #[command(aliases = ["rm", "delete"], about = "Stop and unregister a worker-wide backing service")]
+    Remove {
+        #[arg(help = "Service name")]
+        name: String,
+        #[arg(short = 'w', long = "worker", help = "Remove on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Remove on the default remote worker")]
+        remote: bool,
+    },
+
+    #[command(about = "Mirror all local backing services onto a remote worker")]
+    Sync {
+        #[arg(short = 'w', long = "worker", help = "Target named remote worker (default: global/project default worker)")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Target the default remote worker")]
+        remote: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1497,6 +1674,10 @@ pub enum WorkerDaemonAction {
         worker: String,
         #[arg(long = "forwards")]
         forwards: String,
+        #[arg(long = "bind", default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long = "lan-ip")]
+        lan_ip: Option<String>,
     },
     Watch {
         #[arg(long = "project")]
@@ -1507,6 +1688,8 @@ pub enum WorkerDaemonAction {
         workspace: String,
         #[arg(long = "worker")]
         worker: String,
+        #[arg(long = "skip-initial-sync")]
+        skip_initial_sync: bool,
     },
 }
 
@@ -1616,6 +1799,7 @@ mod worker_cli_tests {
             "2222",
             "--runtime",
             "podman",
+            "--allow-sys-packages",
         ])
         .unwrap();
         match enable_cli.command {
@@ -1625,11 +1809,13 @@ mod worker_cli_tests {
                         remote_root,
                         ssh_port,
                         runtime,
+                        allow_sys_packages,
                     }),
             })) => {
                 assert_eq!(remote_root, "/srv/ws-workers");
                 assert_eq!(ssh_port, Some(2222));
                 assert_eq!(runtime.as_deref(), Some("podman"));
+                assert!(allow_sys_packages);
             }
             other => panic!("unexpected command: {:?}", other),
         }
@@ -1641,5 +1827,37 @@ mod worker_cli_tests {
                 action: Some(WorkerAction::Disable)
             }))
         ));
+
+        let svc_cli = Cli::try_parse_from([
+            "ws",
+            "worker",
+            "service",
+            "add",
+            "postgres",
+            "--version",
+            "16",
+            "-w",
+            "desk-runner",
+        ])
+        .unwrap();
+        match svc_cli.command {
+            Some(Commands::Worker(WorkerCommandArgs {
+                action:
+                    Some(WorkerAction::Service(WorkerServiceArgs {
+                        action:
+                            Some(WorkerServiceAction::Add {
+                                name,
+                                version,
+                                worker,
+                                ..
+                            }),
+                    })),
+            })) => {
+                assert_eq!(name, "postgres");
+                assert_eq!(version.as_deref(), Some("16"));
+                assert_eq!(worker.as_deref(), Some("desk-runner"));
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
     }
 }

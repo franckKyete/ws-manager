@@ -23,7 +23,7 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServiceSpec {
     pub name: String,
     pub command: String,

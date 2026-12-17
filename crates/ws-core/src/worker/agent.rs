@@ -8,7 +8,7 @@ use crate::errors::Result;
 use crate::worker::config::{load_worker_host_config, worker_host_config_path, WorkerHostConfig};
 use crate::worker::protocol::{
     compress_files, decompress_bytes, decompress_files, read_frame, write_frame, AgentRequest,
-    AgentResponse, FilePayload, PROTOCOL_VERSION,
+    AgentResponse, FilePayload, ManifestEntry, PROTOCOL_VERSION,
 };
 use crate::worker::ssh_config::expand_tilde;
 use crate::worker::sync::{
@@ -80,109 +80,7 @@ fn handle_request(
                 ok: false,
                 message: Some(WORKER_NOT_ENABLED_MSG.to_string()),
             },
-            AgentRequest::PushChunk {
-            root_rel,
-            rel_path,
-            offset,
-            total_size: _,
-            mode,
-            mtime_secs,
-            zstd_chunk,
-            is_last,
-        } => {
-            let base = match project_dir.as_ref() {
-                Some(d) => d,
-                None => {
-                    return AgentResponse::Error {
-                        message: "EnsureProject must be called before PushChunk".to_string(),
-                    }
-                }
-            };
-            let target = match resolve_safe_path(base, &root_rel) {
-                Ok(p) => p,
-                Err(e) => return AgentResponse::Error { message: e.to_string() },
-            };
-            let dest = match resolve_safe_path(&target, &rel_path) {
-                Ok(p) => p,
-                Err(e) => return AgentResponse::Error { message: e.to_string() },
-            };
-            let parent = dest.parent().unwrap_or(&target);
-            if let Err(e) = fs::create_dir_all(parent) {
-                return AgentResponse::Error {
-                    message: format!("Failed to create directory '{}': {}", parent.display(), e),
-                };
-            }
-            let chunk = match decompress_bytes(&zstd_chunk) {
-                Ok(c) => c,
-                Err(e) => return AgentResponse::Error { message: e.to_string() },
-            };
-
-            let staging_name = format!(
-                ".ws-chunk-{:x}",
-                blake3::hash(rel_path.as_bytes()).as_bytes()[0..8]
-                    .iter()
-                    .fold(0u64, |acc, &b| (acc << 8) | b as u64)
-            );
-            let staging_path = parent.join(staging_name);
-
-            let open_res = if offset == 0 {
-                fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&staging_path)
-            } else {
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&staging_path)
-            };
-            let mut file = match open_res {
-                Ok(f) => f,
-                Err(e) => {
-                    return AgentResponse::Error {
-                        message: format!("Failed to open staging file for '{}': {}", rel_path, e),
-                    }
-                }
-            };
-            if let Err(e) = std::io::Write::write_all(&mut file, &chunk) {
-                let _ = fs::remove_file(&staging_path);
-                return AgentResponse::Error {
-                    message: format!("Failed to write chunk for '{}': {}", rel_path, e),
-                };
-            }
-            drop(file);
-
-            if is_last {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&staging_path, fs::Permissions::from_mode(mode));
-                }
-                if mtime_secs > 0 {
-                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&staging_path) {
-                        let ts = std::time::UNIX_EPOCH
-                            + std::time::Duration::from_secs(mtime_secs as u64);
-                        let _ = f.set_modified(ts);
-                    }
-                }
-                if dest.is_dir() {
-                    let _ = fs::remove_dir_all(&dest);
-                }
-                if let Err(e) = fs::rename(&staging_path, &dest) {
-                    let _ = fs::remove_file(&staging_path);
-                    return AgentResponse::Error {
-                        message: format!("Failed to finalize '{}': {}", rel_path, e),
-                    };
-                }
-            }
-
-            AgentResponse::Ack {
-                count: if is_last { 1 } else { 0 },
-                bytes: chunk.len() as u64,
-            }
-        }
-        AgentRequest::Shutdown => AgentResponse::Ack { count: 0, bytes: 0 },
+            AgentRequest::Shutdown => AgentResponse::Ack { count: 0, bytes: 0 },
             _ => AgentResponse::Error {
                 message: WORKER_NOT_ENABLED_MSG.to_string(),
             },
@@ -492,6 +390,115 @@ fn handle_request(
                 bytes: chunk.len() as u64,
             }
         }
+        AgentRequest::PullManifest { root_rel, paths } => {
+            let base = match project_dir.as_ref() {
+                Some(d) => d,
+                None => {
+                    return AgentResponse::Error {
+                        message: "EnsureProject must be called before PullManifest".to_string(),
+                    }
+                }
+            };
+            let target = match resolve_safe_path(base, &root_rel) {
+                Ok(p) => p,
+                Err(e) => return AgentResponse::Error { message: e.to_string() },
+            };
+            let mut entries: Vec<ManifestEntry> = Vec::new();
+            let mut missing: Vec<String> = Vec::new();
+
+            for rel in paths {
+                let full = match resolve_safe_path(&target, &rel) {
+                    Ok(p) => p,
+                    Err(e) => return AgentResponse::Error { message: e.to_string() },
+                };
+                let meta = match fs::symlink_metadata(&full) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        missing.push(rel);
+                        continue;
+                    }
+                };
+                if meta.is_dir() {
+                    for dent in WalkDir::new(&full).into_iter().flatten() {
+                        let p = dent.path();
+                        let dm = match fs::symlink_metadata(p) {
+                            Ok(m) if !m.is_dir() => m,
+                            _ => continue,
+                        };
+                        if let Ok(r) = p.strip_prefix(&target) {
+                            let r_str = r.to_string_lossy().replace('\\', "/");
+                            if let Ok(entry) = build_manifest_entry(p, r_str, &dm) {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                } else if let Ok(entry) = build_manifest_entry(&full, rel.clone(), &meta) {
+                    entries.push(entry);
+                }
+            }
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            AgentResponse::PullManifest { entries, missing }
+        }
+        AgentRequest::PullChunk {
+            root_rel,
+            rel_path,
+            offset,
+            max_bytes,
+        } => {
+            use std::io::{Read, Seek, SeekFrom};
+            let base = match project_dir.as_ref() {
+                Some(d) => d,
+                None => {
+                    return AgentResponse::Error {
+                        message: "EnsureProject must be called before PullChunk".to_string(),
+                    }
+                }
+            };
+            let target = match resolve_safe_path(base, &root_rel) {
+                Ok(p) => p,
+                Err(e) => return AgentResponse::Error { message: e.to_string() },
+            };
+            let full = match resolve_safe_path(&target, &rel_path) {
+                Ok(p) => p,
+                Err(e) => return AgentResponse::Error { message: e.to_string() },
+            };
+            let mut f = match fs::File::open(&full) {
+                Ok(f) => f,
+                Err(e) => {
+                    return AgentResponse::Error {
+                        message: format!("Failed to open '{}': {}", rel_path, e),
+                    }
+                }
+            };
+            let total_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if offset > 0 {
+                if let Err(e) = f.seek(SeekFrom::Start(offset)) {
+                    return AgentResponse::Error {
+                        message: format!("Failed to seek '{}': {}", rel_path, e),
+                    };
+                }
+            }
+            let cap = max_bytes.min(crate::worker::protocol::LARGE_FILE_CHUNK_BYTES);
+            let mut buf = vec![0u8; cap];
+            let n = match f.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    return AgentResponse::Error {
+                        message: format!("Failed to read '{}': {}", rel_path, e),
+                    }
+                }
+            };
+            buf.truncate(n);
+            let is_last = n == 0 || (offset + n as u64) >= total_size;
+            match crate::worker::protocol::compress_bytes(&buf) {
+                Ok(zstd_chunk) => AgentResponse::PullChunk {
+                    zstd_chunk,
+                    raw_len: n,
+                    is_last,
+                },
+                Err(e) => AgentResponse::Error { message: e.to_string() },
+            }
+        }
         AgentRequest::Shutdown => AgentResponse::Ack { count: 0, bytes: 0 },
     }
 }
@@ -551,6 +558,20 @@ fn collect_system_status(host_cfg: &WorkerHostConfig) -> AgentResponse {
         .or_else(|| crate::worker::config::detect_local_container_runtime(None).ok())
         .unwrap_or_default();
 
+    let mise_bin = host_cfg
+        .mise_bin
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(crate::worker::config::detect_local_mise)
+        .unwrap_or_default();
+
+    let pkg_manager = host_cfg
+        .pkg_manager
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(crate::worker::config::detect_local_pkg_manager)
+        .unwrap_or_default();
+
     AgentResponse::SystemStatus {
         hostname,
         os,
@@ -560,5 +581,8 @@ fn collect_system_status(host_cfg: &WorkerHostConfig) -> AgentResponse {
         mem_free_mb,
         disk_free_gb,
         container_runtime,
+        mise_bin,
+        pkg_manager,
+        allow_sys_packages: host_cfg.allow_sys_packages,
     }
 }
