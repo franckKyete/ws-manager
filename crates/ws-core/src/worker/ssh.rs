@@ -1,5 +1,5 @@
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +41,73 @@ pub struct WsClientHandler {
     policy: HostKeyPolicy,
 }
 
+/// Check `known_hosts`, tolerating lines with newer OpenSSH key algorithms that
+/// `ssh-key` does not yet recognize (e.g. OpenSSH 10's `ssh-mldsa44-ed25519`).
+fn check_known_hosts_tolerating_unknown_keys(
+    host: &str,
+    port: u16,
+    server_public_key: &PublicKey,
+    path: &Path,
+) -> std::result::Result<bool, russh::keys::Error> {
+    match check_known_hosts_path(host, port, server_public_key, path) {
+        Ok(matched) => Ok(matched),
+        Err(e @ russh::keys::Error::KeyChanged { .. }) => Err(e),
+        Err(orig_err) => {
+            let Ok(contents) = std::fs::read_to_string(path) else {
+                return Err(orig_err);
+            };
+            let mut filtered = String::with_capacity(contents.len());
+            let mut skipped_any = false;
+            for line in contents.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    filtered.push_str(line);
+                    filtered.push('\n');
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let first = match parts.next() {
+                    Some(p) => p,
+                    None => continue,
+                };
+                // Skip optional @cert-authority / @revoked marker before host patterns
+                let key_type = if first.starts_with('@') {
+                    parts.next(); // host pattern
+                    parts.next()
+                } else {
+                    parts.next()
+                };
+                let key_data = parts.next();
+                if let (Some(kt), Some(kd)) = (key_type, key_data) {
+                    let probe = format!("{} {}", kt, kd);
+                    if PublicKey::from_openssh(&probe).is_ok() {
+                        filtered.push_str(line);
+                        filtered.push('\n');
+                    } else {
+                        skipped_any = true;
+                    }
+                } else {
+                    skipped_any = true;
+                }
+            }
+            if !skipped_any {
+                return Err(orig_err);
+            }
+            let tmp_path = std::env::temp_dir().join(format!(
+                "ws-known-hosts-{}-{}.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            if std::fs::write(&tmp_path, filtered.as_bytes()).is_err() {
+                return Err(orig_err);
+            }
+            let res = check_known_hosts_path(host, port, server_public_key, &tmp_path);
+            let _ = std::fs::remove_file(&tmp_path);
+            res
+        }
+    }
+}
+
 impl client::Handler for WsClientHandler {
     type Error = russh::Error;
 
@@ -61,7 +128,12 @@ impl client::Handler for WsClientHandler {
                         .open(path);
                 }
 
-                match check_known_hosts_path(&self.host, self.port, server_public_key, path) {
+                match check_known_hosts_tolerating_unknown_keys(
+                    &self.host,
+                    self.port,
+                    server_public_key,
+                    path,
+                ) {
                     Ok(true) => Ok(true),
                     Ok(false) => {
                         if !allow_tofu || !io::stdin().is_terminal() {
@@ -102,9 +174,16 @@ impl client::Handler for WsClientHandler {
                             Ok(false)
                         }
                     }
+                    Err(russh::keys::Error::KeyChanged { line }) => {
+                        eprintln!(
+                            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED for '{}:{}' (known_hosts line {})! Refusing connection.",
+                            self.host, self.port, line
+                        );
+                        Ok(false)
+                    }
                     Err(e) => {
                         eprintln!(
-                            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED for '{}:{}' ({})! Refusing connection.",
+                            "SSH known_hosts verification failed for '{}:{}' ({}); refusing connection.",
                             self.host, self.port, e
                         );
                         Ok(false)
@@ -623,5 +702,48 @@ pub fn shell_escape(arg: &str) -> String {
         arg.to_string()
     } else {
         format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_known_hosts_tolerates_unknown_key_types_and_still_detects_mismatch() {
+        let pub1_str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC7Z2T8yxIe8n7S77JQj88KmjKAONvqdV8NZr+8EXUL4";
+        let pub2_str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let pub1 = PublicKey::from_openssh(pub1_str).unwrap();
+        let pub2 = PublicKey::from_openssh(pub2_str).unwrap();
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "64.177.51.164 {}", pub1_str).unwrap();
+        // Simulate OpenSSH 10 post-quantum host key line that ssh-key 0.6 doesn't recognize
+        writeln!(
+            tmp,
+            "64.177.51.164 ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAA=="
+        )
+        .unwrap();
+        tmp.flush().unwrap();
+
+        // Matching key must succeed despite the unknown algorithm line
+        let matched = check_known_hosts_tolerating_unknown_keys(
+            "64.177.51.164",
+            22,
+            &pub1,
+            tmp.path(),
+        )
+        .unwrap();
+        assert!(matched);
+
+        // Different key for the same host must still be rejected as KeyChanged
+        let err = check_known_hosts_tolerating_unknown_keys(
+            "64.177.51.164",
+            22,
+            &pub2,
+            tmp.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, russh::keys::Error::KeyChanged { .. }));
     }
 }

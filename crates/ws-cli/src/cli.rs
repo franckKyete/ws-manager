@@ -1594,8 +1594,10 @@ pub enum WorkerServiceAction {
         version: Option<String>,
         #[arg(long = "image", help = "Custom container image")]
         image: Option<String>,
-        #[arg(short = 'p', long = "port", help = "Service port override")]
+        #[arg(short = 'p', long = "port", help = "Primary service port override")]
         port: Option<u16>,
+        #[arg(long = "publish", value_name = "HOST:CONTAINER", help = "Additional published port mapping (repeatable, e.g. 8025:8025)")]
+        publish: Vec<String>,
         #[arg(short = 'e', long = "env", value_name = "KEY=VAL", help = "Environment variable override (repeatable)")]
         env: Vec<String>,
         #[arg(long = "external", help = "Use an existing external service URL instead of spawning a container")]
@@ -1636,6 +1638,16 @@ pub enum WorkerServiceAction {
         remote: bool,
     },
 
+    #[command(about = "Recreate and restart a worker-wide backing service (applies catalog/config changes)")]
+    Restart {
+        #[arg(help = "Service name")]
+        name: String,
+        #[arg(short = 'w', long = "worker", help = "Restart on a named remote worker")]
+        worker: Option<String>,
+        #[arg(long = "remote", help = "Restart on the default remote worker")]
+        remote: bool,
+    },
+
     #[command(aliases = ["rm", "delete"], about = "Stop and unregister a worker-wide backing service")]
     Remove {
         #[arg(help = "Service name")]
@@ -1652,6 +1664,14 @@ pub enum WorkerServiceAction {
         worker: Option<String>,
         #[arg(long = "remote", help = "Target the default remote worker")]
         remote: bool,
+    },
+
+    #[command(about = "Inspect or initialize the declarative Docker service catalog (~/.config/ws/services.yml)")]
+    Catalog {
+        #[arg(long = "init", help = "Write the built-in catalog to ~/.config/ws/services.yml for editing")]
+        init: bool,
+        #[arg(long = "force", help = "Overwrite existing ~/.config/ws/services.yml when used with --init")]
+        force: bool,
     },
 }
 

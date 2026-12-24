@@ -498,8 +498,9 @@ fn execute_worker_service_action(
 ) -> Result<(), String> {
     use ws_core::models::InfraServiceConfig;
     use ws_core::worker::services::{
-        local_worker_service_add, local_worker_service_list, local_worker_service_remove,
-        local_worker_service_start, local_worker_service_stop,
+        list_catalog_rows, local_worker_service_add, local_worker_service_list,
+        local_worker_service_remove, local_worker_service_restart, local_worker_service_start,
+        local_worker_service_stop, user_services_catalog_path, write_default_user_catalog,
     };
     use ws_core::worker::ssh::{shell_escape, REMOTE_PATH_EXPORT};
 
@@ -538,6 +539,7 @@ fn execute_worker_service_action(
             version,
             image,
             port,
+            publish,
             env,
             external,
             no_start,
@@ -561,6 +563,10 @@ fn execute_worker_service_action(
                 if let Some(p) = port {
                     fwd.push("--port".to_string());
                     fwd.push(p.to_string());
+                }
+                for pm in publish {
+                    fwd.push("--publish".to_string());
+                    fwd.push(pm);
                 }
                 for kv in env {
                     fwd.push("--env".to_string());
@@ -590,6 +596,7 @@ fn execute_worker_service_action(
                 image,
                 scope: Some("worker".to_string()),
                 port,
+                ports: publish,
                 env: env_map,
                 external_url: external,
                 ..Default::default()
@@ -650,6 +657,21 @@ fn execute_worker_service_action(
             OutputHandler::print_success(&format!("Stopped worker service '{}'.", name));
             Ok(())
         }
+        WorkerServiceAction::Restart {
+            name,
+            worker,
+            remote,
+        } => {
+            if let Some(worker_opt) = resolve_worker_flag(worker.as_deref(), remote) {
+                return forward_remote(worker_opt, vec!["restart".to_string(), name]);
+            }
+            let ep = local_worker_service_restart(&name).map_err(|e| e.to_string())?;
+            OutputHandler::print_success(&format!(
+                "Restarted worker service '{}' at {}.",
+                name, ep.url
+            ));
+            Ok(())
+        }
         WorkerServiceAction::Remove {
             name,
             worker,
@@ -703,6 +725,36 @@ fn execute_worker_service_action(
                 ))
             }
         }
+        WorkerServiceAction::Catalog { init, force } => {
+            if init {
+                let path = write_default_user_catalog(force).map_err(|e| e.to_string())?;
+                OutputHandler::print_success(&format!(
+                    "Initialized declarative service catalog at '{}'.",
+                    path.display()
+                ));
+                OutputHandler::print_info(
+                    "Edit this file to override built-in Docker services or define new ones, then run 'ws worker service restart <name>'.",
+                );
+                return Ok(());
+            }
+            let rows = list_catalog_rows(Some(&manager.config.project_root));
+            let mut table = Table::new();
+            table
+                .load_preset(UTF8_FULL_CONDENSED)
+                .set_content_arrangement(ContentArrangement::Dynamic);
+            table.set_header(vec!["Service", "Source", "Image", "Ports"]);
+            for r in rows {
+                table.add_row(vec![r.name, r.source, r.image, r.ports]);
+            }
+            println!("{table}");
+            if let Ok(p) = user_services_catalog_path() {
+                OutputHandler::print_info(&format!(
+                    "User catalog path: {} (run 'ws worker service catalog --init' to create/edit)",
+                    p.display()
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -737,6 +789,10 @@ fn mirror_local_services_to_worker(
             if let Some(port) = svc_cfg.port {
                 args.push("--port".to_string());
                 args.push(port.to_string());
+            }
+            for pm in &svc_cfg.ports {
+                args.push("--publish".to_string());
+                args.push(pm.clone());
             }
             let mut env_keys: Vec<&String> = svc_cfg.env.keys().collect();
             env_keys.sort();

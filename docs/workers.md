@@ -94,7 +94,12 @@ Manage worker-wide shared backing services (like a remote Pantry) from either th
 ws worker service add postgres --version 16 -w desk-runner
 ws worker service add redis -w desk-runner
 ws worker service list -w desk-runner
+ws worker service restart mailpit       # recreate container after catalog/config edits
+ws worker service catalog               # view merged builtin + user Docker service catalog
+ws worker service catalog --init        # export builtin catalog to ~/.config/ws/services.yml
 ```
+
+Built-in Docker service definitions (`postgres`, `redis`, `minio`, `mysql`, `mongo`, `mailpit`) live in a declarative YAML catalog and can be overridden—or extended with new services—in `~/.config/ws/services.yml` (or `.ws/services.yml`) without rebuilding `ws`. Any service supports standard Docker fields (`image`, `port`, `ports`, `env`, `command`, `volumes`, `data_mount`, `data_dir_mode`, `healthcheck`, `url_template`, `init_db_cmd`, `extra_args`).
 
 Or declare project/workspace-scoped services in `ws-project.yml` (most-specific scope wins: `workspace` > `project` > `worker`):
 

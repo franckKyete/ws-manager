@@ -1,0 +1,81 @@
+# Built-in backing service catalog for `ws`.
+# Users can override any entry or add new services in `~/.config/ws/services.yml`
+# (or project-locally in `.ws/services.yml`) without rebuilding `ws`.
+
+postgres:
+  aliases:
+    - postgresql
+    - pg
+  image_repo: postgres
+  default_tag: 16-alpine
+  tag_suffix: -alpine
+  port: 5432
+  env:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    POSTGRES_DB: postgres
+  data_mount: /var/lib/postgresql/data
+  healthcheck: pg_isready -U postgres
+  url_template: "postgresql://postgres:postgres@{host}:{port}/postgres"
+  init_db_cmd: "psql -U {POSTGRES_USER:-postgres} -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='{db}'\" | grep -q 1 || createdb -U {POSTGRES_USER:-postgres} {db}"
+
+redis:
+  image_repo: redis
+  default_tag: 7-alpine
+  tag_suffix: -alpine
+  port: 6379
+  data_mount: /data
+  healthcheck: redis-cli ping
+  url_template: "redis://{host}:{port}"
+
+minio:
+  aliases:
+    - s3
+  image_repo: cgr.dev/chainguard/minio
+  default_tag: latest
+  port: 9000
+  ports:
+    - "9001:9001"
+  env:
+    MINIO_ROOT_USER: minioadmin
+    MINIO_ROOT_PASSWORD: minioadmin
+  command:
+    - server
+    - /data
+    - --console-address
+    - ":9001"
+  data_mount: /data
+  data_dir_mode: "777"
+  url_template: "http://{host}:{port}"
+
+mysql:
+  image_repo: mysql
+  default_tag: "8"
+  port: 3306
+  env:
+    MYSQL_ROOT_PASSWORD: root
+  command:
+    - --log-bin-trust-function-creators=1
+  data_mount: /var/lib/mysql
+  healthcheck: "mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+  url_template: "mysql://root:root@{host}:{port}/mysql"
+  init_db_cmd: "mysql -uroot -p{MYSQL_ROOT_PASSWORD:-root} -e \"CREATE DATABASE IF NOT EXISTS \\`{db}\\`;\""
+
+mongo:
+  aliases:
+    - mongodb
+  image_repo: mongo
+  default_tag: "7"
+  port: 27017
+  data_mount: /data/db
+  url_template: "mongodb://{host}:{port}"
+
+mailpit:
+  aliases:
+    - mail
+  image_repo: axllent/mailpit
+  default_tag: latest
+  port: 1025
+  ports:
+    - "8025:8025"
+  url_template: "smtp://{host}:{port}"
